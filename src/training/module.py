@@ -10,7 +10,9 @@ from src.evaluation.metrics import recall_at_k
 from src.inference.scoring import PairScorer, fit_calibration
 from src.losses.discrimination import discrimination_loss
 from src.losses.invariance import supervised_contrastive_loss
+from src.losses.preservation import PRESERVATION_LOSSES
 from src.models.network import ProductClusteringNet
+from src.training.gradient_diagnostics import GradientDiagnostics, compute_representation_drift
 
 
 def model_fingerprint(config: dict) -> str:
@@ -19,6 +21,12 @@ def model_fingerprint(config: dict) -> str:
 
 class ProductClusteringModule(L.LightningModule):
     """Joint training of the I-JEPA branch, the invariance head and the discrimination head.
+
+    Supports:
+    - Feature preservation regularization against a frozen DINOv2 reference teacher
+    - Gradient conflict diagnostics between JEPA, SupCon and EBM on shared backbone
+    - Staged training with configurable per-loss start epochs
+    - Representation drift tracking
 
     Every validation epoch clusters the validation split exactly as evaluation does
     (kNN candidates, calibrated pair probability, union-find) and logs B-cubed F1,
@@ -34,6 +42,23 @@ class ProductClusteringModule(L.LightningModule):
         self.validation_diagnostics: dict | None = None
         self._val_batches: list[dict] = []
 
+        # --- gradient diagnostics ---
+        diag_cfg = config.get("gradient_diagnostics") or {}
+        self._grad_diag = GradientDiagnostics(
+            self.net.backbone,
+            every_n_steps=int(diag_cfg.get("every_n_steps", 0)),
+        )
+
+        # --- preservation loss ---
+        preserve_cfg = config["model"].get("preservation") or {}
+        self._preserve_enabled = preserve_cfg.get("enabled", False)
+        self._preserve_type = preserve_cfg.get("loss_type", "cosine")
+        self._preserve_level = preserve_cfg.get("level", "cls")
+
+        # --- cached reference features for VRAM savings ---
+        self._cached_ref_features: torch.Tensor | None = None
+        self._cache_valid_for_batch: int = -1
+
     # ----------------------------------------------------------------- training
     def _weight(self, name: str) -> float:
         part = self.loss_cfg[name]
@@ -41,36 +66,83 @@ class ProductClusteringModule(L.LightningModule):
             return 0.0
         return float(part["weight"])
 
+    def _preservation_weight(self) -> float:
+        """Get the preservation loss weight, respecting start_epoch."""
+        cfg = self.loss_cfg.get("preservation") or {}
+        if not self._preserve_enabled:
+            return 0.0
+        start = int(cfg.get("start_epoch", 0))
+        if self.current_epoch < start:
+            return 0.0
+        return float(cfg.get("weight", 0.1))
+
     def training_step(self, batch, batch_idx):
         data, masks_context, masks_target = batch
         images, labels = data["image"], data["label"]
         out = self.net(images)
         logs, total = {}, images.new_zeros(())
 
+        # Track individual weighted losses for gradient diagnostics
+        individual_losses: dict[str, torch.Tensor] = {}
+
+        # --- invariance / SupCon ---
         weight = self._weight("invariance")
         if weight:
             loss = supervised_contrastive_loss(out["z_inv"], labels, float(self.loss_cfg["invariance"]["temperature"]))
-            total = total + weight * loss
+            weighted = weight * loss
+            total = total + weighted
             logs["train/invariance_loss"] = loss
+            individual_losses["invariance"] = weighted
 
+        # --- discrimination / EBM ---
         weight = self._weight("discrimination")
         if weight:
             cfg = self.loss_cfg["discrimination"]
             energy = self.net.discrimination_head.energy_matrix(out["z_dis"])
             parts = discrimination_loss(energy, labels, float(cfg["margin"]), float(cfg["ranking_weight"]), float(cfg["bce_weight"]))
-            total = total + weight * parts["loss"]
+            weighted = weight * parts["loss"]
+            total = total + weighted
             logs.update({f"train/discrimination_{k}": v for k, v in parts.items()})
+            individual_losses["discrimination"] = weighted
 
+        # --- I-JEPA ---
         weight = self._weight("ijepa")
         if weight and self.net.ijepa is not None:
             parts = self.net.ijepa(self.net.backbone, images, masks_context, masks_target)
-            total = total + weight * parts["loss"]
+            weighted = weight * parts["loss"]
+            total = total + weighted
             logs.update({f"train/ijepa_{k}": v for k, v in parts.items()})
+            individual_losses["ijepa"] = weighted
+
+        # --- feature preservation ---
+        pweight = self._preservation_weight()
+        if pweight > 0 and self.net.reference_teacher is not None:
+            student_pooled = out["pooled"]
+            with torch.no_grad():
+                ref_pooled = self.net.reference_features(images)
+            preserve_fn = PRESERVATION_LOSSES[self._preserve_type]
+            p_loss = preserve_fn(student_pooled, ref_pooled)
+            weighted = pweight * p_loss
+            total = total + weighted
+            logs["train/preservation_loss"] = p_loss
+            logs["train/preservation_weight"] = pweight
+            individual_losses["preservation"] = weighted
+
+            # Representation drift metrics (cheap, computed with existing tensors)
+            drift = compute_representation_drift(student_pooled, ref_pooled)
+            logs.update({f"train/{k}": v for k, v in drift.items()})
 
         if not logs:
             raise RuntimeError(f"No loss is active at epoch {self.current_epoch}. Check loss.*.weight and start_epoch.")
         logs["train/loss"] = total
         self.log_dict(logs, on_step=True, on_epoch=True, batch_size=len(labels))
+
+        # --- gradient diagnostics ---
+        if self._grad_diag.should_measure(self.global_step) and len(individual_losses) > 1:
+            diag_metrics = self._grad_diag.measure(individual_losses, total)
+            if diag_metrics:
+                self.log_dict(diag_metrics, on_step=True, on_epoch=False, batch_size=len(labels))
+
         return total
 
     def ema_momentum(self) -> float:
@@ -135,11 +207,18 @@ class ProductClusteringModule(L.LightningModule):
     # --------------------------------------------------------------- validation
     def validation_step(self, batch, batch_idx):
         out = self.net(batch["image"])
-        self._val_batches.append({
+        entry = {
             "z_inv": out["z_inv"].float().cpu(),
             "z_dis": out["z_dis"].float().cpu(),
             "label": batch["label"].cpu(),
-        })
+        }
+        # Measure drift on validation data too
+        if self.net.reference_teacher is not None:
+            with torch.no_grad():
+                ref = self.net.reference_features(batch["image"])
+            entry["student_pooled"] = out["pooled"].float().cpu()
+            entry["ref_pooled"] = ref.float().cpu()
+        self._val_batches.append(entry)
 
     def on_validation_epoch_end(self):
         batches, self._val_batches = self._val_batches, []
@@ -172,6 +251,14 @@ class ProductClusteringModule(L.LightningModule):
         }
         if best["cluster_accuracy"] is not None:
             metrics["val/cluster_accuracy"] = best["cluster_accuracy"]
+
+        # Log validation drift if reference teacher exists
+        if all("student_pooled" in b for b in batches):
+            s = torch.cat([b["student_pooled"] for b in batches])
+            r = torch.cat([b["ref_pooled"] for b in batches])
+            drift = compute_representation_drift(s, r)
+            metrics.update({f"val/{k}": v for k, v in drift.items()})
+
         self.log_dict({k: float(v) for k, v in metrics.items()}, on_epoch=True)
         self.calibration = calibration
         self.validation_diagnostics = {**diag, "labels": labels, "epoch": int(self.current_epoch)}

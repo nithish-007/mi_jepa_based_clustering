@@ -75,6 +75,12 @@ model:
     dropout: 0.0
     detach_input: false
 
+  # --- Frozen reference teacher for feature preservation ---
+  preservation:
+    enabled: false                 # true = create a frozen copy of the original DINOv2
+    loss_type: cosine              # cosine | mse
+    level: cls                     # cls-level preservation (future: patch, intermediate)
+
 loss:
   ijepa:
     weight: 1.0
@@ -89,6 +95,9 @@ loss:
     margin: 1.0                    # hardest positive must be this much lower in energy than hardest negative
     ranking_weight: 1.0
     bce_weight: 1.0
+  preservation:                    # only active if model.preservation.enabled: true
+    weight: 0.1                    # start conservative; tune via ablation
+    start_epoch: 0
 
 optimizer:
   backbone_lr: 2.0e-5
@@ -126,6 +135,10 @@ validation:                        # clustering run on the val split after every
     linkage_check: average         # average: reject merges whose sampled cross pairs score low | single
     max_check_pairs: 32
     threshold_grid: [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+
+# --- Gradient conflict diagnostics ---
+gradient_diagnostics:
+  every_n_steps: 0                 # 0 = disabled; e.g. 100 to log every 100 steps
 
 mlflow:
   experiment: rp2k-product-clustering

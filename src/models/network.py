@@ -3,6 +3,12 @@
                    +--> I-JEPA predictor (+ EMA target encoder)    [training only]
     image -> ViT --+--> pooled -> InvarianceHead      -> z_inv    (kNN candidates)
                    +--> pooled -> DiscriminationHead  -> z_dis -> E(z_dis_i, z_dis_j)
+
+The frozen reference teacher used for feature preservation lives in
+``src/models/reference.py`` and is deliberately NOT a submodule of this network, so it
+never appears in ``state_dict()``, checkpoints, the optimizer or Lightning's train/eval
+switching. The I-JEPA EMA target encoder (``self.ijepa.target_encoder``) is a different
+network: it follows the online backbone by momentum updates.
 """
 from __future__ import annotations
 
@@ -23,13 +29,20 @@ class ProductClusteringNet(nn.Module):
         self.discrimination_head = DiscriminationHead(dim, model_cfg["discrimination_head"])
         self.ijepa = IJEPABranch(self.backbone, model_cfg["ijepa"]) if model_cfg["ijepa"].get("enabled", True) else None
 
-    def forward(self, images: torch.Tensor) -> dict:
-        pooled = self.backbone(images)
-        return {
+    def forward(self, images: torch.Tensor, block_ids=(), return_tokens: bool = False) -> dict:
+        """``block_ids`` / ``return_tokens`` expose intermediate CLS and patch tokens for preservation."""
+        tokens, blocks = self.backbone.forward_with_blocks(images, block_ids=block_ids)
+        pooled = self.backbone.pool(tokens)
+        out = {
             "pooled": pooled,
             "z_inv": self.invariance_head(pooled),
             "z_dis": self.discrimination_head(pooled),
         }
+        if block_ids:
+            out["block_cls"] = torch.stack([blocks[i][:, 0] for i in sorted(blocks)], dim=1)
+        if return_tokens:
+            out["patch_tokens"] = tokens[:, self.backbone.num_prefix :]
+        return out
 
     def energy(self, z_dis_a: torch.Tensor, z_dis_b: torch.Tensor) -> torch.Tensor:
         return self.discrimination_head.energy(z_dis_a, z_dis_b)

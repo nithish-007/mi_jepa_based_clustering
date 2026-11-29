@@ -1,0 +1,26 @@
+# Stage 2 - protected, selective adaptation: last 2 blocks trainable, conservative backbone LR,
+# cosine feature preservation against the frozen original DINOv2 (ablation 6). No I-JEPA yet.
+#   python scripts/train.py configs/train_stage2_protected.yaml
+# The unprotected twin is configs/train_stage2_unprotected.yaml (ablation 5).
+base: configs/train.yaml
+experiment:
+  name: stage2_protected_b2
+  stage: stage2_protected
+model:
+  backbone:
+    trainable_blocks: 2          # start with 1-2 blocks, not 4 (compare 1 / 2 / 4 only if budget allows)
+  ijepa:
+    enabled: false
+loss:
+  ijepa: {weight: 0.0}
+  preservation:
+    weight: 1.0                  # see report: chosen so the preservation gradient is comparable to SupCon's
+    start_epoch: 0               # at the drift the reported run reached; tune by validation ablation
+preservation:
+  enabled: true
+  source: online
+  levels: [cls]
+  loss_type: cosine
+optimizer:
+  backbone_lr: 1.0e-5            # half of the reported run
+  head_lr: 5.0e-4

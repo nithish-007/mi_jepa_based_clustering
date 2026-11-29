@@ -1,0 +1,13 @@
+# Stage 3 - protected student + genuine patch-level I-JEPA (online context encoder, predictor,
+# EMA target encoder following the student). The frozen reference stays separate and immutable.
+#   python scripts/train.py configs/train_stage3_jepa.yaml
+# Compare with configs/train_stage2_protected.yaml (identical except I-JEPA) = JEPA-on vs JEPA-off.
+base: configs/train_stage2_protected.yaml
+experiment:
+  name: stage3_protected_jepa_b2
+  stage: stage3_protected_jepa
+model:
+  ijepa:
+    enabled: true
+loss:
+  ijepa: {weight: 1.0}

@@ -90,13 +90,46 @@ def safe_cosine(a: torch.Tensor, b: torch.Tensor) -> float | None:
 
 
 class GradientDiagnostics:
+    """Per-objective gradient geometry on the shared trainable backbone parameters.
+
+    ``measure`` is read-only with respect to ``.grad`` (it uses ``torch.autograd.grad`` with
+    ``retain_graph=True``), so the ordinary weighted-sum backward that follows is unchanged.
+    """
+
     def __init__(self, backbone: nn.Module, every_n_steps: int = 0):
         self.every = int(every_n_steps)
         self.params = shared_parameters(backbone)
         self.history: list[dict] = []
+        self.norm_history: list[dict] = []
 
     def should_measure(self, global_step: int) -> bool:
         return self.every > 0 and bool(self.params) and global_step % self.every == 0
+
+    def measure(self, losses: dict[str, torch.Tensor], scale: float, step: int, epoch: int) -> tuple[dict, PerLossGradients]:
+        grads = compute_per_loss_gradients(losses, self.params, scale=scale)
+        metrics = self.summarize(grads, step, epoch)
+        for name, vector in grads.vectors.items():
+            if len(self.norm_history) < MAX_HISTORY:
+                self.norm_history.append({"step": step, "epoch": epoch, "loss": name, "norm": float(vector.norm())})
+        for name, reason in grads.skipped.items():
+            metrics[f"grad_diag/skipped_{name}"] = 1.0
+        return metrics, grads
+
+    def epoch_summary(self, epoch: int) -> dict[str, float]:
+        """Distribution of the pairwise cosines measured during ``epoch`` (whole shared parameter set)."""
+        out = {}
+        rows = [r for r in self.history if r["epoch"] == epoch and r["scope"] == "all"]
+        for pair in sorted({r["pair"] for r in rows}):
+            values = torch.tensor([r["cosine"] for r in rows if r["pair"] == pair], dtype=torch.float64)
+            out.update({
+                f"grad_diag_epoch/cos_{pair}_mean": float(values.mean()),
+                f"grad_diag_epoch/cos_{pair}_p10": float(torch.quantile(values, 0.1)),
+                f"grad_diag_epoch/cos_{pair}_p50": float(torch.quantile(values, 0.5)),
+                f"grad_diag_epoch/cos_{pair}_p90": float(torch.quantile(values, 0.9)),
+                f"grad_diag_epoch/cos_{pair}_frac_negative": float((values < 0).double().mean()),
+                f"grad_diag_epoch/cos_{pair}_n": float(len(values)),
+            })
+        return out
 
     def summarize(self, grads: PerLossGradients, step: int, epoch: int) -> dict[str, float]:
         """Scalar metrics for MLflow; per-block and per-pair records are appended to ``history``."""

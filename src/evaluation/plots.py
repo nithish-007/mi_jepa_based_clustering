@@ -20,9 +20,13 @@ def pair_diagnostics_figure(edge_features: np.ndarray, edge_same: np.ndarray, fe
         axis.set_title(f"kNN candidate pairs: {name}")
         axis.legend()
     axis = axes[-1]
-    thresholds = [row["threshold"] for row in sweep]
+    best_per_threshold: dict = {}  # with a linkage-threshold grid, keep the best row per merge threshold
+    for row in sweep:
+        if row["threshold"] not in best_per_threshold or row["bcubed_f1"] > best_per_threshold[row["threshold"]]["bcubed_f1"]:
+            best_per_threshold[row["threshold"]] = row
+    thresholds = sorted(best_per_threshold)
     for key in ("bcubed_precision", "bcubed_recall", "bcubed_f1"):
-        axis.plot(thresholds, [row[key] for row in sweep], marker="o", label=key)
+        axis.plot(thresholds, [best_per_threshold[t][key] for t in thresholds], marker="o", label=key)
     axis.set_xlabel("merge probability threshold")
     axis.set_title("validation clustering vs threshold")
     axis.legend()

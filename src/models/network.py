@@ -29,9 +29,11 @@ class ProductClusteringNet(nn.Module):
         self.discrimination_head = DiscriminationHead(dim, model_cfg["discrimination_head"])
         self.ijepa = IJEPABranch(self.backbone, model_cfg["ijepa"]) if model_cfg["ijepa"].get("enabled", True) else None
 
-    def forward(self, images: torch.Tensor, block_ids=(), return_tokens: bool = False) -> dict:
-        """``block_ids`` / ``return_tokens`` expose intermediate CLS and patch tokens for preservation."""
-        tokens, blocks = self.backbone.forward_with_blocks(images, block_ids=block_ids)
+    def forward(self, images: torch.Tensor, block_ids=(), return_tokens: bool = False, return_prefix: bool = False) -> dict:
+        """``block_ids`` / ``return_tokens`` / ``return_prefix`` expose what feature preservation needs:
+        intermediate CLS tokens, final patch tokens, and the (no-grad) tokens entering the first
+        trainable block, from which the frozen reference computes the original model's output."""
+        tokens, blocks, prefix = self.backbone.forward_with_blocks(images, block_ids=block_ids, return_prefix=True)
         pooled = self.backbone.pool(tokens)
         out = {
             "pooled": pooled,
@@ -42,6 +44,8 @@ class ProductClusteringNet(nn.Module):
             out["block_cls"] = torch.stack([blocks[i][:, 0] for i in sorted(blocks)], dim=1)
         if return_tokens:
             out["patch_tokens"] = tokens[:, self.backbone.num_prefix :]
+        if return_prefix:
+            out["prefix_tokens"] = prefix.detach()
         return out
 
     def energy(self, z_dis_a: torch.Tensor, z_dis_b: torch.Tensor) -> torch.Tensor:

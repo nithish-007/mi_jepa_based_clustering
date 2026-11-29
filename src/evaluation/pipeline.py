@@ -19,7 +19,7 @@ import pandas as pd
 from src.config import resolve_path, save_yaml
 from src.data.dataset import encode_labels
 from src.data.splits import load_manifest, select_records
-from src.evaluation.metrics import clustering_metrics, recall_at_k
+from src.evaluation.metrics import clustering_metrics, open_world_metrics, recall_at_k
 from src.evaluation.plots import cluster_size_figure, pair_diagnostics_figure
 from src.inference.embedding import extract_embeddings, load_model, pick_device
 from src.inference.pipeline import GRAPH_METHODS, calibrate, predict, supports
@@ -35,6 +35,11 @@ def _subset(embeddings: dict, rows: np.ndarray) -> dict:
 
 
 def evaluate_model(entry: dict, config: dict, manifest: pd.DataFrame, device) -> list[dict]:
+    cal_cfg = config["calibration"]
+    scored_splits = {c["split"] for c in config["corpora"]}
+    if cal_cfg["split"] in scored_splits:
+        raise ValueError(f"calibration.split={cal_cfg['split']!r} is also scored; calibration must use held-out "
+                         "validation identities only")
     root = resolve_path(config["data"]["root"])
     out_dir = resolve_path(config["output_dir"]) / f"evaluation_{entry['name']}"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -53,7 +58,9 @@ def evaluate_model(entry: dict, config: dict, manifest: pd.DataFrame, device) ->
             continue
         calibration, diag = calibrate(method, model, val_emb, val_labels, cluster_cfg, seed)
         calibrations[method] = {**calibration, "pair_auc": diag["pair_auc"], "val_metrics": diag["best"],
-                                "candidate_recall": diag["candidate_recall_of_positives"]}
+                                "candidate_recall": diag["candidate_recall_of_positives"],
+                                "fitted_on": {"split": cal_cfg["split"], "images": int(len(val)),
+                                              "skus": int(val["sku_id"].nunique())}}
         fig = pair_diagnostics_figure(diag["edge_features"], diag["edge_same"], calibration["features"],
                                       diag["threshold_sweep"], title=f"{model.name} / {method} / validation")
         fig.savefig(out_dir / f"validation_pairs_{method}.png", dpi=110)
@@ -79,10 +86,12 @@ def evaluate_model(entry: dict, config: dict, manifest: pd.DataFrame, device) ->
                 print(f"  skip {method} on {corpus_name}: {len(frame)} images > limit {limits[method]}", flush=True)
                 continue
             start = time.perf_counter()
-            pred, extra = predict(method, model, emb, cluster_cfg, seed, calibrations.get(method), int(labels.max() + 1))
+            oracle_k = int(labels.max() + 1) if method == "kmeans_oracle" else None  # open-world methods never get K
+            pred, extra = predict(method, model, emb, cluster_cfg, seed, calibrations.get(method), oracle_k)
             seconds = time.perf_counter() - start
             row = {"model": model.name, "corpus": corpus_name, "method": method, "seconds": round(seconds, 2),
-                   **clustering_metrics(labels, pred)}
+                   "uses_true_k": method == "kmeans_oracle",
+                   **clustering_metrics(labels, pred), **open_world_metrics(labels, pred, extra.get("edges"))}
             if "neighbors" in extra:
                 row.update(recall_at_k(extra["neighbors"], labels))
             rows.append(row)
@@ -110,8 +119,10 @@ def _log_mlflow(config: dict, model, table: pd.DataFrame, out_dir: Path) -> None
     with mlflow.start_run(run_name=f"evaluate_{model.name}", tags={"stage": "evaluate", "model": model.name}):
         mlflow.log_param("checkpoint", str(model.checkpoint))
         for row in table.to_dict("records"):
-            for key in ("bcubed_f1", "bcubed_precision", "bcubed_recall", "pairwise_f1", "nmi", "ari",
-                        "cluster_accuracy", "cluster_count_ratio", "recall_at_1"):
+            for key in ("bcubed_f1", "bcubed_precision", "bcubed_recall", "pairwise_f1", "pairwise_precision",
+                        "pairwise_recall", "nmi", "ari", "cluster_accuracy", "cluster_count_ratio", "recall_at_1",
+                        "false_merge_rate", "false_split_rate", "unassigned_fraction", "candidate_edge_recall",
+                        "oracle_bcubed_recall", "n_pred_clusters"):
                 value = row.get(key)
                 if value is not None and not (isinstance(value, float) and np.isnan(value)):
                     mlflow.log_metric(f"{row['corpus']}/{row['method']}/{key}", float(value))

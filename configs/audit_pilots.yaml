@@ -1,0 +1,41 @@
+# Controlled ablation of the staged pilot runs: same splits, preprocessing, candidate policy and
+# validation-only calibration for every model.   python scripts/audit_clustering.py configs/audit_pilots.yaml
+base: configs/audit.yaml
+output_dir: results/audit_pilots
+
+models:
+  - name: dinov2_vits14_frozen     # ablation 1 (cosine variants only: no energy head)
+    checkpoint: null
+    backbone:
+      name: vit_small_patch14_dinov2.lvd142m
+      checkpoint: ~/.cache/torch/hub/checkpoints/dinov2_vits14_pretrain.pth
+      pretrained: true
+      pooling: cls
+    data: {image_size: 196, resize: pad}
+  - {name: pilot_s1_frozen, checkpoint: best}              # ablations 2, 3, 4 (heads on a frozen encoder)
+  - {name: pilot_s2_unprotected_b2, checkpoint: best}      # ablation 5
+  - {name: pilot_s2_protected_b2, checkpoint: best}        # ablation 6
+  - {name: pilot_s3_protected_jepa_b2, checkpoint: best}   # ablation 7
+  - {name: pilot_s0_reported_b4, checkpoint: best}         # reported design at the same budget
+  - {name: ijepa_ebm_vits14, checkpoint: best}             # reported checkpoint (epoch 0 of the original run)
+
+corpora:
+  - {name: test_20, split: test, max_skus: 20, max_images_per_sku: null}
+  - {name: test_100, split: test, max_skus: 100, max_images_per_sku: null}
+  - {name: test_250, split: test, max_skus: 250, max_images_per_sku: null}
+  - {name: test_all, split: test, max_skus: null, max_images_per_sku: 20}
+
+clustering:
+  threshold_grid: [0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+
+variants:
+  - {name: cosine+energy, features: cosine+energy, val_max_images_per_sku: 10}
+  - {name: cosine, features: cosine, val_max_images_per_sku: 10}
+  - {name: energy, features: energy, val_max_images_per_sku: 10}
+  # candidates and cosine from the encoder's pooled feature instead of z_inv: for the frozen model this is
+  # plain DINOv2; with energy it is "frozen DINOv2 + EBM, no SupCon" (ablation 3)
+  - {name: pooled_cosine, features: cosine, candidate_embedding: pooled, val_max_images_per_sku: 10}
+  - {name: pooled_candidates+energy, features: energy, candidate_embedding: pooled, val_max_images_per_sku: 10}
+  # calibration on denser validation clusters
+  - {name: cosine+energy_cal100, features: cosine+energy, val_max_images_per_sku: 100}
+  - {name: cosine_cal100, features: cosine, val_max_images_per_sku: 100}

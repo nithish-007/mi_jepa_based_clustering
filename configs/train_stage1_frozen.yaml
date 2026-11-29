@@ -1,0 +1,20 @@
+# Stage 1 - frozen DINOv2, train only the SupCon (z_inv) and EBM (z_dis + energy) heads.
+# Question: can product identity be learned without changing any DINOv2 weight?
+#   python scripts/train.py configs/train_stage1_frozen.yaml
+# Ablation 4 (SupCon + EBM). Evaluate with methods graph / graph_cosine / graph_energy for ablations 2-4.
+base: configs/train.yaml
+experiment:
+  name: stage1_frozen_heads
+  stage: stage1_frozen_heads
+model:
+  backbone:
+    trainable_blocks: 0          # whole encoder frozen (runs under no_grad -> cheapest stage)
+  ijepa:
+    enabled: false               # I-JEPA cannot change a frozen encoder
+loss:
+  ijepa: {weight: 0.0}
+  preservation: {weight: 0.0}
+preservation:
+  enabled: false                 # nothing can drift
+gradient_diagnostics:
+  every_n_steps: 0               # no shared trainable backbone parameters

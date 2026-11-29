@@ -14,6 +14,13 @@ from src.training.trainer import train
 from tests.fixtures import data_config, make_image_tree, train_config
 
 
+def _mlflow_metric_keys(config: dict, run_id: str) -> set[str]:
+    import mlflow
+
+    client = mlflow.tracking.MlflowClient(tracking_uri=config["mlflow"]["tracking_uri"])
+    return set(client.get_run(run_id).data.metrics)
+
+
 class EndToEndTests(unittest.TestCase):
     def test_train_resume_evaluate_and_cluster(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -24,21 +31,35 @@ class EndToEndTests(unittest.TestCase):
         prepare_splits(data_config(tmp))
         config = train_config(tmp)
 
+        config["trainer"]["max_epochs"] = 3
         first = train(config)
         directory = tmp / "checkpoints" / "tiny"
         names = sorted(p.name for p in directory.glob("*.ckpt"))
-        self.assertEqual(len(names), 3, names)
+        self.assertEqual(len(names), 4, names)  # best three + last
         self.assertIn("last.ckpt", names)
         self.assertTrue(all(n == "last.ckpt" or (n.startswith("epoch_") and "-bcubed_f1_" in n) for n in names), names)
         state = torch.load(directory / "last.ckpt", map_location="cpu", weights_only=False)
         self.assertIn(state["calibration"]["threshold"], config["validation"]["clustering"]["threshold_grid"])
         self.assertEqual(state["mlflow_run_id"], first["mlflow_run_id"])
+        self.assertIn("rng_states", state)
+        self.assertFalse(any(k.startswith("net.reference") or "suffix" in k for k in state["state_dict"]))
+        self.assertTrue(state["gradient_diagnostics_history"])
+        steps_before = state["global_step"]
 
-        config["trainer"]["max_epochs"] = 3
-        second = train(config)
+        metrics = _mlflow_metric_keys(config, first["mlflow_run_id"])
+        for key in ("val_init/bcubed_f1", "val/bcubed_f1", "val/drift/cosine_mean", "train/drift/cosine_mean_step",
+                    "train/preservation_loss_step", "grad_diag/cos_discrimination_vs_invariance",
+                    "grad_diag_epoch/cos_discrimination_vs_invariance_mean", "perf/train_images_per_second"):
+            self.assertIn(key, metrics)
+
+        config["trainer"]["max_epochs"] = 4
+        second = train(config)  # resumes from last.ckpt (no second val_init run)
         self.assertEqual(second["mlflow_run_id"], first["mlflow_run_id"])
-        self.assertEqual(torch.load(directory / "last.ckpt", map_location="cpu", weights_only=False)["epoch"], 3)
-        self.assertEqual(len(list(directory.glob("*.ckpt"))), 3)
+        resumed = torch.load(directory / "last.ckpt", map_location="cpu", weights_only=False)
+        self.assertEqual(resumed["epoch"], 4)  # Lightning stores the number of completed epochs
+        self.assertGreater(resumed["global_step"], steps_before)
+        self.assertEqual(len(list(directory.glob("*.ckpt"))), 4)
+        self.assertEqual(len(second["best_k_checkpoints"]), 3)
 
         eval_cfg = load_config("configs/evaluate.yaml")
         eval_cfg.update({
@@ -53,7 +74,8 @@ class EndToEndTests(unittest.TestCase):
         eval_cfg["calibration"]["max_images_per_sku"] = None
         eval_cfg["clustering"]["hdbscan"]["pca_dim"] = None
         summary = evaluate(eval_cfg)
-        self.assertEqual(set(summary["method"]), {"graph", "graph_cosine", "hdbscan", "kmeans_oracle"})
+        self.assertEqual(set(summary["method"]), {"graph", "graph_cosine", "graph_energy", "hdbscan", "kmeans_oracle"})
+        self.assertTrue(summary.loc[summary["method"] != "kmeans_oracle", "uses_true_k"].eq(False).all())
         self.assertTrue(summary["bcubed_f1"].between(0, 1).all())
         self.assertTrue((tmp / "results" / "evaluation_tiny" / "calibration.json").is_file())
 

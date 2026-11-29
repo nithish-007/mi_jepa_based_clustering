@@ -1,14 +1,26 @@
 from __future__ import annotations
 
+import hashlib
+import time
+
 import lightning as L
 import torch
 from lightning.pytorch.callbacks import EarlyStopping, LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.loggers import MLFlowLogger
 
+from src.config import resolve_path
 from src.data.datamodule import ProductDataModule
 from src.training.callbacks import MLflowRunSetup, ValidationPlots
 from src.training.checkpoints import FILENAME, checkpoint_dir, resolve_checkpoint
 from src.training.module import ProductClusteringModule
+
+
+def _sha256(path) -> str:
+    digest = hashlib.sha256()
+    with open(resolve_path(path), "rb") as handle:
+        while block := handle.read(1 << 22):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def train(config: dict) -> dict:
@@ -30,7 +42,9 @@ def train(config: dict) -> dict:
         tracking_uri=mlflow_cfg["tracking_uri"],
         run_name=config["experiment"]["name"],
         run_id=run_id,
-        tags={"stage": "train", "experiment_name": config["experiment"]["name"]},
+        tags={"stage": "train", "experiment_name": config["experiment"]["name"],
+              "training_stage": str(config["experiment"].get("stage", "baseline")),
+              "manifest_sha256": _sha256(config["data"]["manifest"])},
     )
     checkpointing = ModelCheckpoint(
         dirpath=directory,
@@ -42,36 +56,52 @@ def train(config: dict) -> dict:
         auto_insert_metric_name=False,
         enable_version_counter=False,
     )
+    plots = ValidationPlots(int(mlflow_cfg.get("plot_every_n_epochs", 1)))
     callbacks = [
         checkpointing,
         EarlyStopping(monitor=ckpt_cfg["monitor"], mode=ckpt_cfg["mode"], patience=int(stop_cfg["patience"]),
                       min_delta=float(stop_cfg.get("min_delta", 0.0))),
         LearningRateMonitor(logging_interval="step"),
         MLflowRunSetup(config, resumed_from=str(resume) if resume else None),
-        ValidationPlots(int(mlflow_cfg.get("plot_every_n_epochs", 1))),
+        plots,
     ]
-    trainer = L.Trainer(
-        default_root_dir=str(directory),
-        max_epochs=int(trainer_cfg["max_epochs"]),
+    common = dict(
         accelerator=trainer_cfg.get("accelerator", "auto"),
         devices=1,
         precision=trainer_cfg["precision"],
+        limit_val_batches=trainer_cfg.get("limit_val_batches") or 1.0,
+        logger=logger,
+    )
+    if resume is None and config["validation"].get("before_training", True):
+        # The untrained initialisation, scored by the identical validation pipeline -> val_init/*.
+        print("Validating the initial model before any optimizer step", flush=True)
+        L.Trainer(default_root_dir=str(directory), callbacks=[plots], enable_checkpointing=False, **common).validate(
+            module, datamodule=datamodule)
+    trainer = L.Trainer(
+        default_root_dir=str(directory),
+        max_epochs=int(trainer_cfg["max_epochs"]),
         accumulate_grad_batches=int(trainer_cfg.get("accumulate_grad_batches", 1)),
         gradient_clip_val=trainer_cfg.get("gradient_clip_val"),
         limit_train_batches=trainer_cfg.get("limit_train_batches") or 1.0,
-        limit_val_batches=trainer_cfg.get("limit_val_batches") or 1.0,
         log_every_n_steps=int(trainer_cfg.get("log_every_n_steps", 50)),
         num_sanity_val_steps=0,
-        logger=logger,
         callbacks=callbacks,
+        **common,
     )
+    started = time.perf_counter()
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
     trainer.fit(module, datamodule=datamodule, ckpt_path=str(resume) if resume else None)
     score = checkpointing.best_model_score
+    cuda = torch.cuda.is_available()
     return {
         "best_checkpoint": checkpointing.best_model_path,
         "best_score": float(score) if score is not None else None,
+        "best_k_checkpoints": sorted(checkpointing.best_k_models),
         "last_checkpoint": str(directory / "last.ckpt"),
         "mlflow_run_id": logger.run_id,
         "stopped_epoch": trainer.current_epoch,
-        "peak_gpu_memory_mb": torch.cuda.max_memory_allocated() / 2**20 if torch.cuda.is_available() else None,
+        "fit_seconds": round(time.perf_counter() - started, 1),
+        "peak_gpu_allocated_mb": torch.cuda.max_memory_allocated() / 2**20 if cuda else None,
+        "peak_gpu_reserved_mb": torch.cuda.max_memory_reserved() / 2**20 if cuda else None,
     }

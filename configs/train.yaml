@@ -7,6 +7,7 @@
 
 experiment:
   name: ijepa_ebm_vits14
+  stage: baseline                  # free-text label stored as an MLflow tag (see configs/train_stage*.yaml)
 seed: 0
 
 data:
@@ -58,9 +59,10 @@ model:
       embed_dim: 192
       depth: 4                     # number of predictor transformer blocks
       num_heads: 6
-    ema:                           # target-encoder momentum, linear from start to end over training
+    ema:                           # target-encoder momentum from start to end over training
       start: 0.996
       end: 1.0
+      schedule: linear             # linear (what the reported run used) | cosine
 
   invariance_head:                 # z_inv: SupCon embedding used for kNN
     hidden_dims: [512]             # one entry per hidden layer, e.g. [1024, 512]
@@ -75,11 +77,17 @@ model:
     dropout: 0.0
     detach_input: false
 
-  # --- Frozen reference teacher for feature preservation ---
-  preservation:
-    enabled: false                 # true = create a frozen copy of the original DINOv2
-    loss_type: cosine              # cosine | mse
-    level: cls                     # cls-level preservation (future: patch, intermediate)
+
+# Frozen original-DINOv2 reference (NOT the I-JEPA EMA target). Kept outside the model's state_dict.
+# enabled: true builds it whenever trainable_blocks > 0 and logs drift (train/drift/*, val/drift/*);
+# it only regularises when loss.preservation.weight > 0.
+preservation:
+  enabled: true
+  source: online                   # online: exact, same augmented view, runs only the trainable suffix | cache
+  levels: [cls]                    # cls | intermediate | patch (combine only after an ablation)
+  intermediate_blocks: []          # trainable block indices for the intermediate level, e.g. [10]
+  loss_type: cosine                # cosine: 1 - cos | mse: squared distance of unit vectors
+  cache_dir: data/cache/reference  # source: cache only
 
 loss:
   ijepa:
@@ -95,8 +103,9 @@ loss:
     margin: 1.0                    # hardest positive must be this much lower in energy than hardest negative
     ranking_weight: 1.0
     bce_weight: 1.0
-  preservation:                    # only active if model.preservation.enabled: true
-    weight: 0.1                    # start conservative; tune via ablation
+  preservation:                    # needs preservation.enabled: true
+    weight: 0.0                    # 0 = monitor drift only (the reported baseline had no preservation)
+    end_weight: null               # optional linear schedule from weight to end_weight over training
     start_epoch: 0
 
 optimizer:
@@ -121,7 +130,7 @@ checkpoint:
   dir: checkpoints
   monitor: val/bcubed_f1
   mode: max
-  save_top_k: 2                    # plus last.ckpt, which is always written
+  save_top_k: 3                    # best three by val/bcubed_f1, plus last.ckpt, which is always written
   resume: auto                     # auto: continue from last.ckpt if it exists | never | <path to .ckpt>
 
 early_stopping:
@@ -129,16 +138,20 @@ early_stopping:
   min_delta: 0.0
 
 validation:                        # clustering run on the val split after every epoch
+  before_training: true            # also score the untrained model (val_init/*) on a fresh run
   clustering:
+    candidate_embedding: z_inv     # z_inv | pooled (pooled for a model trained without SupCon)
+    features: cosine+energy        # the validation score that selects checkpoints
     k_neighbors: 10
     mutual: false
     linkage_check: average         # average: reject merges whose sampled cross pairs score low | single
     max_check_pairs: 32
     threshold_grid: [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 
-# --- Gradient conflict diagnostics ---
+# Per-objective gradient cosines on the shared trainable backbone parameters (grad_diag/*).
 gradient_diagnostics:
-  every_n_steps: 0                 # 0 = disabled; e.g. 100 to log every 100 steps
+  every_n_steps: 50                # 0 = off. Each measurement costs one extra backward per objective.
+  surgery: none                    # none | pcgrad (experimental; only for the conflict ablation)
 
 mlflow:
   experiment: rp2k-product-clustering

@@ -46,14 +46,36 @@ def apply_overrides(config: dict, overrides: list[str]) -> dict:
     return result
 
 
+def deep_merge(base: dict, override: dict) -> dict:
+    """``override`` wins; nested dicts are merged key by key, everything else is replaced."""
+    result = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = deep_merge(result[key], value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def _read_yaml(path: Path, seen: tuple = ()) -> dict:
+    """A YAML file may start from another one with ``base: <path>`` (relative to the project root)."""
+    if path in seen:
+        raise ValueError(f"Circular 'base:' chain through {path}")
+    with open(path, encoding="utf-8") as handle:
+        config = yaml.safe_load(handle) or {}
+    parent = config.pop("base", None)
+    if parent:
+        config = deep_merge(_read_yaml(resolve_path(parent), (*seen, path)), config)
+    return config
+
+
 def load_config(default_path: str | Path, argv: list[str] | None = None) -> dict:
     """Load ``default_path``, or a YAML path given as the first argument, then apply overrides."""
     argv = list(argv or [])
     path = resolve_path(default_path)
     if argv and argv[0].endswith((".yaml", ".yml")):
         path = resolve_path(argv.pop(0))
-    with open(path, encoding="utf-8") as handle:
-        config = yaml.safe_load(handle) or {}
+    config = _read_yaml(path)
     config = apply_overrides(config, argv)
     config["_source"] = str(path)
     return config

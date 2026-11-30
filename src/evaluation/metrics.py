@@ -79,6 +79,45 @@ def clustering_metrics(labels_true, labels_pred) -> dict:
     }
 
 
+def open_world_metrics(labels_true, labels_pred, edges: np.ndarray | None = None) -> dict:
+    """Error decomposition for open-world clustering. Labels are used for scoring only.
+
+    false_merge_rate       share of predicted clusters (size >= 2) that mix more than one SKU
+    false_split_rate       share of SKUs (>= 2 images) spread over more than one predicted cluster
+    fragments_per_sku      mean number of predicted clusters per SKU (1.0 = no over-segmentation)
+    unassigned_fraction    share of images left as singletons / unassigned
+    candidate_edge_recall  share of all same-SKU pairs proposed by the candidate graph
+    oracle_bcubed_recall   B-cubed recall if exactly the same-SKU candidate edges were merged: the best
+                           recall any merge rule can reach on this candidate graph without a false merge
+    """
+    true = np.unique(np.asarray(labels_true), return_inverse=True)[1]
+    pred = np.unique(expand_unassigned(labels_pred), return_inverse=True)[1]
+    n = len(true)
+    frame = np.stack([true, pred], axis=1)
+    pairs = np.unique(frame, axis=0)
+    skus_per_cluster = np.bincount(pairs[:, 1])
+    clusters_per_sku = np.bincount(pairs[:, 0])
+    size_pred, size_true = np.bincount(pred), np.bincount(true)
+    multi_pred, multi_true = size_pred >= 2, size_true >= 2
+    out = {
+        "false_merge_rate": float((skus_per_cluster[multi_pred] > 1).mean()) if multi_pred.any() else 0.0,
+        "false_split_rate": float((clusters_per_sku[multi_true] > 1).mean()) if multi_true.any() else 0.0,
+        "fragments_per_sku": float(clusters_per_sku.mean()),
+        "unassigned_fraction": float((size_pred[pred] == 1).mean()),
+    }
+    if edges is not None:
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+
+        edges = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+        positive = edges[true[edges[:, 0]] == true[edges[:, 1]]] if len(edges) else edges
+        out["candidate_edge_recall"] = float(len(positive) / max(_pairs(size_true), 1.0))
+        graph = coo_matrix((np.ones(len(positive)), (positive[:, 0], positive[:, 1])), shape=(n, n))
+        oracle = connected_components(graph, directed=False)[1]
+        out["oracle_bcubed_recall"] = clustering_metrics(true, oracle)["bcubed_recall"]
+    return out
+
+
 def recall_at_k(neighbors: np.ndarray, labels: np.ndarray, ks=(1, 5)) -> dict:
     """Retrieval recall from a precomputed kNN table (self excluded). Queries whose product has
     no other image are skipped."""

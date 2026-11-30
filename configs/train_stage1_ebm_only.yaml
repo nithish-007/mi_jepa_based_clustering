@@ -1,0 +1,12 @@
+# Ablation 3 - frozen DINOv2 + EBM head only (no SupCon). Candidates come from the frozen pooled
+# feature, because z_inv is an untrained head here.
+#   python scripts/train.py configs/train_stage1_ebm_only.yaml
+base: configs/train_stage1_frozen.yaml
+experiment:
+  name: stage1_frozen_ebm_only
+  stage: stage1_frozen_ebm_only
+loss:
+  invariance: {weight: 0.0}
+validation:
+  clustering:
+    candidate_embedding: pooled

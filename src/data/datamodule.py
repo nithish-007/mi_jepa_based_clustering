@@ -48,7 +48,15 @@ class ProductDataModule(L.LightningDataModule):
         self.train_set = ProductImageDataset.from_manifest(train, self.root, train_transform(self.data_cfg))
         self.val_set = ProductImageDataset.from_manifest(val, self.root, eval_transform(self.data_cfg))
         self.train_families, _ = encode_labels(train["family"])
+        self.train_frame = train  # row i <-> dataset index i (the reference-feature cache relies on it)
         self.val_frame = val
+        self.split_summary = {
+            split: {"images": int((manifest["split"] == split).sum()), "skus": int(manifest.loc[manifest["split"] == split, "sku_id"].nunique())}
+            for split in ("train", "val", "test")
+        }
+        overlap = set(train["sku_id"]) & set(val["sku_id"])
+        if overlap:
+            raise RuntimeError(f"{len(overlap)} SKUs are in both train and val")
 
     def train_dataloader(self) -> DataLoader:
         sampler_cfg = self.data_cfg["sampler"]

@@ -1,0 +1,8 @@
+# Ablation 5 - identical to stage 2 but without the preservation loss (drift is still measured).
+#   python scripts/train.py configs/train_stage2_unprotected.yaml
+base: configs/train_stage2_protected.yaml
+experiment:
+  name: stage2_unprotected_b2
+  stage: stage2_unprotected
+loss:
+  preservation: {weight: 0.0}

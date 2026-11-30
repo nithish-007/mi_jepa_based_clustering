@@ -78,20 +78,49 @@ class ViTBackbone(nn.Module):
             x = torch.cat([tokens.expand(x.shape[0], -1, -1), x], dim=1)
         return vit.norm_pre(vit.pos_drop(x))
 
-    def forward_tokens(self, images: torch.Tensor, patch_masks=None) -> torch.Tensor:
-        """Final-norm tokens ``(B, prefix + patches, D)``. ``patch_masks`` follows the I-JEPA convention."""
+    def forward_with_blocks(self, images: torch.Tensor, patch_masks=None, block_ids=(), return_prefix: bool = False):
+        """Final-norm tokens plus the raw output (before the final norm) of the requested blocks.
+
+        The frozen prefix runs under ``no_grad``, so outputs of blocks below ``first_trainable``
+        carry no gradient (and, for a student started from the reference weights, equal the reference).
+        With ``return_prefix`` the tokens entering block ``first_trainable`` are returned as well
+        (third element); the frozen reference continues from them (see ``src/models/reference.py``).
+        """
         x = self.embed_tokens(images, patch_masks)
-        blocks = self.vit.blocks
-        if self.first_trainable:
-            with torch.no_grad():
-                for block in blocks[: self.first_trainable]:
+        wanted, captured, prefix = set(block_ids), {}, None
+        for index, block in enumerate(self.vit.blocks):
+            if index == self.first_trainable:
+                prefix = x
+            if index < self.first_trainable:
+                with torch.no_grad():
                     x = block(x)
-        for block in blocks[self.first_trainable :]:
-            if self.grad_checkpointing and torch.is_grad_enabled():
+            elif self.grad_checkpointing and torch.is_grad_enabled():
                 x = checkpoint(block, x, use_reentrant=False)
             else:
                 x = block(x)
-        return self.vit.norm(x)
+            if index in wanted:
+                captured[index] = x
+        if prefix is None:  # nothing trainable: the "prefix" is the whole stack
+            prefix = x
+        tokens = self.vit.norm(x)
+        return (tokens, captured, prefix) if return_prefix else (tokens, captured)
+
+    def prefix_parameters(self) -> list[tuple[str, torch.Tensor]]:
+        """Every parameter/buffer that produces the tokens entering block ``first_trainable``."""
+        named = list(self.vit.named_parameters()) + list(self.vit.named_buffers())
+        out = []
+        for name, tensor in named:
+            parts = name.split(".")
+            if parts[0] == "blocks" and int(parts[1]) >= self.first_trainable:
+                continue
+            if parts[0] in ("norm", "fc_norm", "head", "head_drop"):
+                continue
+            out.append((name, tensor))
+        return out
+
+    def forward_tokens(self, images: torch.Tensor, patch_masks=None) -> torch.Tensor:
+        """Final-norm tokens ``(B, prefix + patches, D)``. ``patch_masks`` follows the I-JEPA convention."""
+        return self.forward_with_blocks(images, patch_masks)[0]
 
     def pool(self, tokens: torch.Tensor) -> torch.Tensor:
         if self.pooling == "cls":

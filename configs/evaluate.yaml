@@ -28,15 +28,17 @@ models:
 methods:
   - graph                          # cosine + energy (needs the discrimination head)
   - graph_cosine                   # ablation: cosine only
+  - graph_energy                   # ablation: energy only (same kNN candidates)
   - hdbscan
-  - kmeans_oracle                  # diagnostic: is given the true number of products
+  - kmeans_oracle                  # DIAGNOSTIC ONLY: is given the true number of products; not open-world
 
 calibration:
   split: val
   max_skus: null
   max_images_per_sku: 10
 
-corpora:                           # nested subsets of the test split
+# Never a split listed in corpora (enforced). The weights and threshold(s) are fitted here only.
+corpora:                           # nested subsets of the test split; test_all = every test SKU, <= 20 images each
   - {name: test_20, split: test, max_skus: 20, max_images_per_sku: null}
   - {name: test_100, split: test, max_skus: 100, max_images_per_sku: null}
   - {name: test_250, split: test, max_skus: 250, max_images_per_sku: null}

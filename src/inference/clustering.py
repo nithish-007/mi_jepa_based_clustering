@@ -62,8 +62,19 @@ class _UnionFind:
 
 
 def graph_cluster(n: int, edges: np.ndarray, probs: np.ndarray, threshold: float, pair_prob=None,
-                  linkage_check: str = "average", max_check_pairs: int = 32, seed: int = 0) -> np.ndarray:
-    """Labels ``0..C-1`` (singletons included). ``pair_prob(i_idx, j_idx)`` scores arbitrary pairs."""
+                  linkage_check: str = "average", max_check_pairs: int = 32, seed: int = 0,
+                  linkage_threshold: float | None = None) -> np.ndarray:
+    """Labels ``0..C-1`` (singletons included). ``pair_prob(i_idx, j_idx)`` scores arbitrary pairs.
+
+    An edge is a merge candidate when its probability is >= ``threshold``. With
+    ``linkage_check: average`` the merge of two multi-image clusters is accepted only if the mean
+    probability of sampled cross pairs is >= ``linkage_threshold`` (default: ``threshold``), so one
+    bad edge cannot chain two clusters together. Edges are visited in descending probability with a
+    stable sort and a seeded sampler, so the result is deterministic. No labels are used.
+    """
+    if linkage_check not in ("average", "single"):
+        raise ValueError(f"linkage_check must be average or single, got {linkage_check!r}")
+    link_t = threshold if linkage_threshold is None else float(linkage_threshold)
     rng = np.random.default_rng(seed)
     forest = _UnionFind(n)
     order = np.argsort(-probs, kind="stable")
@@ -78,7 +89,7 @@ def graph_cluster(n: int, edges: np.ndarray, probs: np.ndarray, threshold: float
             m = min(max_check_pairs, len(left) * len(right))
             i = rng.choice(left, m)
             j = rng.choice(right, m)
-            if pair_prob(i, j).mean() < threshold:
+            if pair_prob(i, j).mean() < link_t:
                 continue
         forest.union(a, b)
     roots = np.array([forest.find(i) for i in range(n)])

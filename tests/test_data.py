@@ -16,6 +16,26 @@ class ConfigAndIndexingTests(unittest.TestCase):
         config = apply_overrides({"a": {"b": 1}}, ["a.b=2", "a.c=[1, 2]", "d=null"])
         self.assertEqual(config, {"a": {"b": 2, "c": [1, 2]}, "d": None})
 
+    def test_stage_configs_inherit_from_train_yaml(self):
+        from src.config import load_config
+
+        base = load_config("configs/train.yaml")
+        s1 = load_config("configs/train_stage1_frozen.yaml")
+        s2 = load_config("configs/train_stage2_protected.yaml")
+        s2u = load_config("configs/train_stage2_unprotected.yaml")
+        s3 = load_config("configs/train_stage3_jepa.yaml", ["loss.preservation.weight=0.5"])
+        self.assertNotIn("base", s3)
+        self.assertEqual((s1["model"]["backbone"]["trainable_blocks"], s1["model"]["ijepa"]["enabled"]), (0, False))
+        self.assertEqual((s2["model"]["backbone"]["trainable_blocks"], s2["model"]["ijepa"]["enabled"]), (2, False))
+        self.assertGreater(s2["loss"]["preservation"]["weight"], 0)
+        self.assertEqual(s2u["loss"]["preservation"]["weight"], 0.0)
+        self.assertEqual({k: v for k, v in s2u.items() if k not in ("experiment", "loss", "_source")},
+                         {k: v for k, v in s2.items() if k not in ("experiment", "loss", "_source")})
+        self.assertTrue(s3["model"]["ijepa"]["enabled"])
+        self.assertEqual(s3["loss"]["preservation"]["weight"], 0.5)  # CLI override beats the file chain
+        self.assertEqual(s3["model"]["backbone"]["name"], base["model"]["backbone"]["name"])
+        self.assertEqual(base["checkpoint"]["save_top_k"], 3)
+
     def test_cp437_directory_names_are_repaired(self):
         original = "可口可乐330ml"
         self.assertEqual(decode_sku_dirname(original.encode("utf-8").decode("cp437")), original)

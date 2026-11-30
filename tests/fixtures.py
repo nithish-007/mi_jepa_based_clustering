@@ -57,5 +57,8 @@ def train_config(tmp: Path) -> dict:
     config["trainer"].update({"max_epochs": 2, "precision": "32-true", "accelerator": "cpu", "log_every_n_steps": 1})
     config["checkpoint"]["dir"] = str(tmp / "checkpoints")
     config["mlflow"].update({"tracking_uri": f"sqlite:///{(tmp / 'mlflow.db').as_posix()}", "log_grad_norm_every_n_steps": 1})
+    config["preservation"].update({"enabled": True, "source": "online", "levels": ["cls"]})
+    config["loss"]["preservation"]["weight"] = 0.1
+    config["gradient_diagnostics"]["every_n_steps"] = 1
     config["_source"] = str(PROJECT_ROOT / "configs" / "train.yaml")
     return config

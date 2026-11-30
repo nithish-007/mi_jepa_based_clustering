@@ -1,0 +1,9 @@
+# Stage 4 (optional) - stage 3 with PCGrad on the shared backbone. Run ONLY if the gradient
+# diagnostics show persistent, harmful conflict; compare against stage 3 (plain weighted sum).
+#   python scripts/train.py configs/train_stage4_pcgrad.yaml
+base: configs/train_stage3_jepa.yaml
+experiment:
+  name: stage4_protected_jepa_pcgrad_b2
+  stage: stage4_pcgrad
+gradient_diagnostics:
+  surgery: pcgrad                # roughly doubles the backward cost

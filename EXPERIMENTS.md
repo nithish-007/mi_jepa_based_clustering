@@ -47,7 +47,11 @@ The results come from `mlflow.db`, `results/**/audit.csv`, `results/evaluation_*
    - From the first epoch onward they point the same way (+0.29 to +0.48, 0% of measurements negative).
 7. **Training saturates early, and the energy head overfits.**
    - Validation B³ reaches its plateau (0.85 ± 0.004) after about 3,000 steps, while validation pair AUC declines.
-   - Dropout 0.1 on the energy head removes that decline in a pilot and gives +0.004 validation B³. That is about one seed-standard-deviation, so it is not yet established (§7.11).
+   - Dropout 0.1 on the energy head looked promising in a single-seed pilot (§7.11), but **did not replicate at full length over 3 seeds** (§7.14):
+     - Best validation B³ during training is lower in every seed (mean 0.8450 vs 0.8517).
+     - The late decline in pair AUC is still present.
+     - Under the final pipeline: validation 0.871 vs 0.874, test_full 0.880 vs 0.881, ahead in only 1 of 3 seeds.
+   - **The final design has no energy-head dropout.**
 
 ---
 
@@ -293,6 +297,7 @@ The changes are grouped by area. The existing folder layout, MLflow logging, ear
 | E10 | Energy-head regularisation pilots | MLflow `pilot_b4_nojepa_base`, `pilot_b4_ebm_drop0.1`, `pilot_b4_ebm_w0.5` | 7.11 |
 | E11 | Cluster-level merge pass and denser calibration, 6 models × 4 corpora | `results/audit_final/` (`audit.csv`, `seed_summary.csv`, `seed_pairs.csv`) | 7.12 |
 | E12 | Final evaluation of the chosen pipeline | `results/final/` | 7.13 |
+| E13 | Energy-head dropout 0.1 at full length (3 seeds) | MLflow `full_b4_nojepa_drop0.1{,_s1,_s2}`; rows in `results/audit_final/audit.csv` (`configs/audit_dropout.yaml`); `results/dropout/` | 7.14 |
 
 Mapping to the ablation list:
 
@@ -647,6 +652,7 @@ Setup: the no-I-JEPA design at the pilot budget (4 epochs × 500 batches, warm-u
 - Dropout 0.1 does what was intended. The late decline in pair AUC almost disappears (−0.001 vs −0.010), training EBM loss stays higher, and the best validation B³ is +0.0036 above the baseline. But its peak AUC is lower (0.847 vs 0.855).
 - Halving the EBM weight is in between.
 - Both gains are within one seed standard deviation of the full runs (validation B³ 0.8483–0.8540 across no-I-JEPA seeds). This is a single-seed pilot, so dropout is a **candidate**, not an established improvement. It is not part of the final design.
+- **Update:** the full-length 3-seed replication (§7.14) did not confirm it. Dropout is not adopted.
 
 ### 7.12 E11 — Cluster-level merge pass and denser calibration (6 models, 3 seeds × 2 designs)
 Setup:
@@ -744,6 +750,60 @@ Run once with `scripts/evaluate.py` into `results/final/`. It reproduces the cor
 - Against frozen DINOv2 under identical calibration, test_full B³ rises from 0.620 to 0.881 (3-seed mean).
 - With 100/SKU calibration, cosine alone almost matches cosine+energy on the dense corpora (test_100, test_250). It stays clearly behind on test_all (−0.034) and test_full (−0.031).
 
+### 7.14 E13 — Energy-head dropout 0.1 at full length (3 seeds)
+**Question.** Does the pilot signal from §7.11 hold up at full length and across seeds?
+
+**Setup.**
+- Design: the final no-I-JEPA design plus `model.discrimination_head.dropout=0.1`, otherwise identical to the full runs (10 epochs, patience 4), with seeds 0, 1 and 2.
+- Clustering: `configs/audit_dropout.yaml` reruns the exact protocol of §7.12 (same 4 variants, validation calibration, grids and corpora) and appends rows to `results/audit_final/audit.csv`. The comparison is against `full_b4_nojepa{,_s1,_s2}`.
+- Decision rule, fixed before the runs: adopt dropout only if (a) its mean validation B³ under the final pipeline is higher **and** (b) it is ahead on test_full in at least 2 of the 3 seed pairs.
+
+**Training.**
+
+| Run | Seed | Epochs | Best epoch | Best val B³-F1 | Baseline (same seed, no dropout) | Peak reserved VRAM |
+|---|---|---|---|---|---|---|
+| `full_b4_nojepa_drop0.1` | 0 | 10 | 8 | 0.8480 | 0.8527 | 1,556 MB |
+| `full_b4_nojepa_drop0.1_s1` | 1 | 7 | 2 | 0.8476 | 0.8540 | 1,556 MB |
+| `full_b4_nojepa_drop0.1_s2` | 2 | 9 | 4 | 0.8395 | 0.8483 | 1,556 MB |
+| **Mean** | | | | **0.8450** | **0.8517** | |
+
+- Epochs took about 6.5 min each, the same as without dropout.
+- The wall time of `_s1` (5 h 07 min) includes a stall of about 4.4 h during its first epoch, probably because the machine went to sleep. All its other epochs took the usual ~6.5 min. The stall doesn't affect the results.
+
+**Pair AUC: the late decline does not go away.** Validation pair AUC, peak (epoch) → last epoch:
+
+| Seed | Dropout 0.1 | No dropout |
+|---|---|---|
+| 0 | 0.8575 (2) → 0.8475 (−0.010) | 0.8563 (2) → 0.8451 (−0.011) |
+| 1 | 0.8586 (2) → 0.8281 (−0.031) | 0.8585 (4) → 0.8533 (−0.005) |
+| 2 | 0.8521 (4) → 0.8394 (−0.013) | 0.8625 (4, last epoch) → 0.8625 (0.000) |
+
+**Clustering under the final pipeline** (`cosine+energy_cal100_merge`; B³-F1):
+
+| | Seed 0 | Seed 1 | Seed 2 | Mean [min–max] |
+|---|---|---|---|---|
+| val: dropout / none | 0.8766 / 0.8720 | 0.8770 / 0.8785 | 0.8598 / 0.8708 | **0.8711 / 0.8738** |
+| test_full: dropout / none | 0.8780 / 0.8719 | 0.8928 / 0.9032 | 0.8677 / 0.8682 | 0.880 [0.868–0.893] / 0.881 [0.868–0.903] |
+| test_all: dropout / none | 0.8766 / 0.8673 | 0.8639 / 0.8832 | 0.8702 / 0.8649 | 0.870 / 0.872 |
+| test_250: dropout / none | 0.9079 / 0.9120 | 0.9222 / 0.9262 | 0.9029 / 0.9009 | 0.911 / 0.913 |
+| test_100: dropout / none | 0.9462 / 0.9513 | 0.9490 / 0.9524 | 0.9423 / 0.9326 | 0.946 / 0.945 |
+
+Error profile on test_full (3-seed mean, final pipeline):
+
+| Design | B³ P | B³ R | False-merge | False-split | Frag/SKU | Pred clusters | NMI | ARI |
+|---|---|---|---|---|---|---|---|---|
+| no dropout | 0.910 | 0.855 | 0.283 | 0.541 | 2.89 | 799 | 0.951 | 0.851 |
+| dropout 0.1 | 0.918 | 0.844 | 0.280 | 0.579 | 3.19 | 897 | 0.949 | 0.849 |
+
+**Readings.**
+- **The rule fails on both counts.**
+  - (a) Mean validation B³ is lower: 0.8711 vs 0.8738.
+  - (b) Dropout is ahead on test_full in only 1 of 3 seeds (seed 0, +0.006). It is behind in seed 1 (−0.010) and seed 2 (−0.0005).
+  - **Dropout is not adopted.** The final design stays as in §7.13.
+- The pilot effect was a single-seed fluctuation. Its +0.004 was within seed noise, and at full length dropout is lower on best validation B³ in all 3 seeds (−0.005 to −0.009). Its pair AUC still peaks around epochs 2–4 and then declines, by up to −0.031.
+- Dropout makes the model slightly more conservative. It has higher precision (+0.008) and lower recall (−0.011), with about 100 more predicted clusters and more split products (0.579 vs 0.541). The net effect on B³ is about zero.
+- The merge pass behaves the same on these models. It chose a merge threshold of 0.8 for all 3, raised validation B³ by +0.014 on average, and on test raised B³ in 12 of 12 model × corpus cases (+0.012 to +0.021 over the 100/SKU calibration without merge). The clustering-stage result of §7.12 therefore holds on a third set of models.
+
 ---
 
 ## 8. Answers to the research questions
@@ -758,14 +818,14 @@ Run once with `scripts/evaluate.py` into `results/final/`. It reproduces the cor
 | Is there harmful gradient conflict? Is PCGrad needed? | **No.** SupCon↔EBM conflict only at initialisation; I-JEPA is unrelated in direction (cosine about 0) | §7.3 |
 | Can the clustering stage still be improved? | **Yes, at cluster level.** Image-level graph variants (linkage, k, threshold) move B³ by ≤0.01. A learned cluster-level merge pass calibrated on dense validation clusters adds +0.025 to +0.032 on test_full, in every model | §7.6, §7.12 |
 | What is the main error mode? | **Over-segmentation**, now reduced: split SKUs on test_full fall from 66–68% to 54–55%, fragments per SKU from 4.5–4.6 to 2.8–2.9. The false-merge rate rises from 0.21 to 0.28–0.29, so the remaining trade-off is between the two | §7.9, §7.12 |
-| Does training longer help? | No. Plateau from about 3k steps; pair AUC declines afterwards (EBM overfits). Dropout 0.1 on the energy head removes the decline in a pilot (+0.004 val B³, not yet replicated) | §7.1, §7.7, §7.11 |
+| Does training longer help? | No. Plateau from about 3k steps; pair AUC declines afterwards (EBM overfits). Dropout 0.1 on the energy head removed the decline in a single-seed pilot, but **not at full length over 3 seeds**: best val B³ −0.007 on average, val −0.003 and test_full −0.001 under the final pipeline. Not adopted | §7.1, §7.7, §7.11, §7.14 |
 | Does it fit in 4 GB? | Yes. Peak reserved 3.0 GB for the full design; 1.55 GB without I-JEPA | §7.2 |
 
 ---
 
 ## 9. Limitations
 
-- **Seeds.** The two full-length designs have 3 seeds each. Seed-to-seed spread on test_full is up to 0.035 B³ (0.868–0.903 for the final no-I-JEPA pipeline), so differences under about 0.01 are not meaningful. All pilots (E3, E10) are single-seed.
+- **Seeds.** The three full-length designs (I-JEPA, no I-JEPA, no I-JEPA + dropout) have 3 seeds each. Seed-to-seed spread on test_full is up to 0.035 B³ (0.868–0.903 for the final no-I-JEPA pipeline), so differences under about 0.01 are not meaningful. All pilots (E3, E10) are single-seed.
 - **Early stopping shortened two seed runs.** `full_b4_v2_s2` stopped at 9 epochs and `full_b4_nojepa_s2` at 5 (best epoch 0). Both were kept, because early stopping is part of the protocol.
 - **Short pilots.** Pilots used 2,000 steps. Rankings at that budget matched the full runs where both exist (4 blocks > 2 blocks), but this was not verified for every pilot.
 - **Preservation was tested at one weight** (λ=1, 2 blocks). Weaker weights and preservation on the 4-block design are untested.
@@ -778,13 +838,17 @@ Run once with `scripts/evaluate.py` into `results/final/`. It reproduces the cor
 
 ## 10. Recommended next steps
 
-The items from the previous version of this list (seed replicates, energy-head regularisation pilots, a cluster-level merge pass) are done (§7.10–7.12). In order of expected value:
+The items from the previous versions of this list are done:
+- seed replicates, energy-head regularisation pilots and a cluster-level merge pass (§7.10–7.12);
+- the full-length dropout replication (§7.14). It was negative, so the training-side recipe is settled for this backbone.
 
-1. **Replicate energy-head dropout at full length.** Run 3 seeds of the final no-I-JEPA design with `model.discrimination_head.dropout=0.1` and compare them with §7.12 under `configs/audit_final.yaml`. It is the only training-side change with a positive pilot signal (§7.11).
-2. **Reach the unreachable fragments.** About 22% of the fragment mass on test_full has no candidate edge to its product's main cluster. Options:
+The largest remaining lever is the clustering stage. In order of expected value:
+
+1. **Reach the unreachable fragments.** About 22% of the fragment mass on test_full has no candidate edge to its product's main cluster. Options:
    - cluster-level candidates (kNN between cluster centroids);
    - test-time multi-crop embedding averaging.
-3. **Trade false merges against splits explicitly.** The merge pass raises the false-merge rate (0.21 → 0.29). A per-cluster purity check (split clusters whose members form two dense sub-groups) is the natural counterpart.
+2. **Trade false merges against splits explicitly.** The merge pass raises the false-merge rate (0.21 → 0.29). A per-cluster purity check (split clusters whose members form two dense sub-groups) is the natural counterpart.
+3. **If training is revisited**, aim at the pair AUC that peaks early and then declines (epochs 2–4, §7.7, §7.14). Selecting checkpoints by pair AUC rather than B³, or using a shorter schedule, is cheaper to test than further regularisation. Every such change needs 3 seeds: single-seed pilots have not predicted full-length results (§7.14).
 4. **Optional ablation 8b:** preservation λ ∈ {0.1, 0.3} on the 4-block design. Low priority, given §7.4.
 
 ---
@@ -821,6 +885,12 @@ python scripts/train.py experiment.name=pilot_b4_ebm_drop0.1 model.discriminatio
 
 # merge pass + denser calibration, 6 models x 4 corpora (E11), then the seed summary
 python scripts/audit_clustering.py configs/audit_final.yaml
+python scripts/summarize_seeds.py results/audit_final/audit.csv
+
+# energy-head dropout at full length, 3 seeds (E13; whole chain: bash results/dropout/run.sh, resumable)
+python scripts/train.py experiment.name=full_b4_nojepa_drop0.1 seed=0 trainer.max_epochs=10 early_stopping.patience=4 gradient_diagnostics.every_n_steps=100 model.ijepa.enabled=false loss.ijepa.weight=0 model.discrimination_head.dropout=0.1 checkpoint.resume=auto
+#   (same with seed=1 / _s1 and seed=2 / _s2)
+python scripts/audit_clustering.py configs/audit_dropout.yaml     # appends to results/audit_final/audit.csv
 python scripts/summarize_seeds.py results/audit_final/audit.csv
 
 # final evaluation of the chosen pipeline (E12; evaluate.yaml defaults = 100/SKU calibration + graph_merge)

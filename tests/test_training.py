@@ -74,7 +74,7 @@ class EndToEndTests(unittest.TestCase):
         eval_cfg["calibration"]["max_images_per_sku"] = None
         eval_cfg["clustering"]["hdbscan"]["pca_dim"] = None
         summary = evaluate(eval_cfg)
-        self.assertEqual(set(summary["method"]), {"graph", "graph_cosine", "graph_energy", "hdbscan", "kmeans_oracle"})
+        self.assertEqual(set(summary["method"]), {"graph", "graph_cosine", "graph_energy", "graph_merge", "hdbscan", "kmeans_oracle"})
         self.assertTrue(summary.loc[summary["method"] != "kmeans_oracle", "uses_true_k"].eq(False).all())
         self.assertTrue(summary["bcubed_f1"].between(0, 1).all())
         self.assertTrue((tmp / "results" / "evaluation_tiny" / "calibration.json").is_file())

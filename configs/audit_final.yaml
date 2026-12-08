@@ -1,0 +1,33 @@
+# Final controlled comparison: 3 seeds x {I-JEPA, no I-JEPA}, with and without the cluster-level
+# merge pass, on every test corpus including the full 43,112-image test split. Every variant is
+# calibrated on validation identities only and applied frozen to the test corpora.
+#   python scripts/audit_clustering.py configs/audit_final.yaml
+base: configs/audit.yaml
+output_dir: results/audit_final
+
+models:
+  - {name: full_b4_v2, checkpoint: best}
+  - {name: full_b4_v2_s1, checkpoint: best}
+  - {name: full_b4_v2_s2, checkpoint: best}
+  - {name: full_b4_nojepa, checkpoint: best}
+  - {name: full_b4_nojepa_s1, checkpoint: best}
+  - {name: full_b4_nojepa_s2, checkpoint: best}
+
+corpora:
+  - {name: test_100, split: test, max_skus: 100, max_images_per_sku: null}
+  - {name: test_250, split: test, max_skus: 250, max_images_per_sku: null}
+  - {name: test_all, split: test, max_skus: null, max_images_per_sku: 20}
+  - {name: test_full, split: test, max_skus: null, max_images_per_sku: null}
+
+clustering:
+  threshold_grid: [0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+  merge_threshold_grid: [0.5, 0.6, 0.7, 0.8, 0.9, 0.95]
+
+variants:
+  # proposed scorer, as evaluated so far (= evaluate.py method "graph")
+  - {name: cosine+energy, features: cosine+energy, val_max_images_per_sku: 10}
+  # + cluster-level merge pass (= evaluate.py method "graph_merge"); "no merge" is a candidate on val
+  - {name: cosine+energy_merge, features: cosine+energy, val_max_images_per_sku: 10, merge_pass: true}
+  # the same two, calibrated on denser validation clusters (closer to the test cluster sizes)
+  - {name: cosine+energy_cal100, features: cosine+energy, val_max_images_per_sku: 100}
+  - {name: cosine+energy_cal100_merge, features: cosine+energy, val_max_images_per_sku: 100, merge_pass: true}

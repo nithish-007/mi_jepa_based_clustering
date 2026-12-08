@@ -7,12 +7,21 @@ graph method:
      With ``linkage_check: average`` a merge of two existing clusters is accepted only if
      sampled cross pairs also score above the threshold, which stops long chains.
   Items that never merge stay singletons.
+  4. Optional cluster-level merge pass (``merge_pass``): every pair of first-pass clusters joined
+     by at least one candidate edge is described by cluster-level features
+     (``MERGE_FEATURES``), scored by a second calibrated model, and merged with union-find
+     (again with an average-linkage check, now over fragment pairs). It targets
+     over-segmentation: fragments of one product that are linked by a few strong edges but
+     fail the image-level average-linkage check.
 """
 from __future__ import annotations
 
 import faiss
 import numpy as np
+import pandas as pd
 from sklearn.cluster import HDBSCAN, KMeans
+
+MERGE_FEATURES = ["max_edge_logit", "mean_edge_logit", "log_edge_density", "centroid_cosine", "avg_link_logit"]
 from sklearn.decomposition import PCA
 
 
@@ -94,6 +103,76 @@ def graph_cluster(n: int, edges: np.ndarray, probs: np.ndarray, threshold: float
         forest.union(a, b)
     roots = np.array([forest.find(i) for i in range(n)])
     return np.unique(roots, return_inverse=True)[1]
+
+
+def _logit(p: np.ndarray) -> np.ndarray:
+    p = np.clip(np.asarray(p, dtype=np.float64), 1e-6, 1 - 1e-6)
+    return np.log(p / (1 - p))
+
+
+def cluster_pair_features(labels: np.ndarray, edges: np.ndarray, probs: np.ndarray, z: np.ndarray, pair_prob,
+                          max_check_pairs: int = 32, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Features of every pair of clusters joined by at least one candidate edge. Label-free.
+
+    ``labels`` are first-pass cluster ids ``0..C-1``; ``z`` is the (unit-norm) candidate embedding.
+    Returns ``(pairs, features)`` with ``pairs[:, 0] < pairs[:, 1]`` and columns ``MERGE_FEATURES``:
+    max / mean logit of the cross edges, log(1 + cross edges / smaller cluster size), cosine of the
+    two cluster centroids, and the logit of the mean P(same) over ``max_check_pairs`` sampled
+    cross pairs (the image-level average linkage).
+    """
+    labels = np.asarray(labels)
+    a, b = labels[edges[:, 0]], labels[edges[:, 1]]
+    cross = a != b
+    if not cross.any():
+        return np.zeros((0, 2), dtype=np.int64), np.zeros((0, len(MERGE_FEATURES)))
+    frame = pd.DataFrame({"lo": np.minimum(a, b)[cross], "hi": np.maximum(a, b)[cross], "logit": _logit(probs[cross])})
+    grouped = frame.groupby(["lo", "hi"], sort=True)["logit"].agg(["max", "mean", "size"]).reset_index()
+    pairs = grouped[["lo", "hi"]].to_numpy(dtype=np.int64)
+    sizes = np.bincount(labels)
+    density = np.log1p(grouped["size"].to_numpy() / np.minimum(sizes[pairs[:, 0]], sizes[pairs[:, 1]]))
+
+    z = np.asarray(z, dtype=np.float64)
+    centroids = np.zeros((len(sizes), z.shape[1]))
+    np.add.at(centroids, labels, z)
+    centroids /= np.clip(np.linalg.norm(centroids, axis=1, keepdims=True), 1e-12, None)
+    centroid_cos = (centroids[pairs[:, 0]] * centroids[pairs[:, 1]]).sum(axis=1)
+
+    rng = np.random.default_rng(seed)
+    members = np.split(np.argsort(labels, kind="stable"), np.cumsum(sizes)[:-1])
+    m = int(max_check_pairs)
+    left = np.concatenate([rng.choice(members[x], m) for x in pairs[:, 0]])
+    right = np.concatenate([rng.choice(members[y], m) for y in pairs[:, 1]])
+    avg_link = _logit(pair_prob(left, right).reshape(len(pairs), m).mean(axis=1))
+    features = np.stack([grouped["max"].to_numpy(), grouped["mean"].to_numpy(), density, centroid_cos, avg_link], axis=1)
+    return pairs, features
+
+
+def merge_clusters(labels: np.ndarray, pairs: np.ndarray, merge_probs: np.ndarray, threshold: float) -> np.ndarray:
+    """Second-pass union-find over first-pass clusters. Label-free.
+
+    Cluster pairs are visited in descending ``merge_probs``; a pair is merged when its probability is
+    >= ``threshold`` and, if either side already holds several fragments, the mean probability over
+    all scored fragment pairs between the two sides is >= ``threshold`` too (average linkage at the
+    cluster level, so one strong pair cannot chain two products).
+    """
+    labels = np.asarray(labels)
+    n = int(labels.max()) + 1 if len(labels) else 0
+    forest = _UnionFind(n)
+    lookup = {(int(x), int(y)): float(p) for (x, y), p in zip(pairs, merge_probs)}
+    for e in np.argsort(-np.asarray(merge_probs), kind="stable"):
+        if merge_probs[e] < threshold:
+            break
+        ra, rb = forest.find(int(pairs[e, 0])), forest.find(int(pairs[e, 1]))
+        if ra == rb:
+            continue
+        left, right = forest.members[ra], forest.members[rb]
+        if len(left) * len(right) > 1:
+            scored = [lookup[(min(x, y), max(x, y))] for x in left for y in right if (min(x, y), max(x, y)) in lookup]
+            if np.mean(scored) < threshold:
+                continue
+        forest.union(ra, rb)
+    roots = np.array([forest.find(c) for c in range(n)])
+    return np.unique(roots, return_inverse=True)[1][labels]
 
 
 def hdbscan_cluster(z: np.ndarray, cfg: dict) -> np.ndarray:

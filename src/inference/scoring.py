@@ -10,6 +10,12 @@ The weights are fit with class-balanced logistic regression on kNN candidate pai
 validation split, and the merge threshold (and, optionally, a separate linkage threshold for
 the cluster-merge check) is the one that maximises B-cubed F1 when the validation split
 itself is clustered. Test labels are never used here.
+
+With ``merge_pass: true`` a second, cluster-level model is fitted on the same validation
+clustering: each pair of first-pass clusters joined by a candidate edge is labelled "same
+product" when the two clusters' majority SKUs agree, a class-balanced logistic regression is fit
+on ``MERGE_FEATURES``, and the merge threshold is chosen by validation B-cubed F1 (with "no merge"
+as a candidate, so the pass is switched off when it does not help on validation).
 """
 from __future__ import annotations
 
@@ -17,12 +23,13 @@ import copy
 import itertools
 
 import numpy as np
+import pandas as pd
 import torch
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 
 from src.evaluation.metrics import clustering_metrics, open_world_metrics
-from src.inference.clustering import candidate_edges, graph_cluster, knn
+from src.inference.clustering import MERGE_FEATURES, candidate_edges, cluster_pair_features, graph_cluster, knn, merge_clusters
 
 FEATURE_MODES = {"cosine": ["cosine"], "energy": ["neg_energy"], "cosine+energy": ["cosine", "neg_energy"]}
 
@@ -136,6 +143,13 @@ def fit_calibration(scorer: PairScorer, labels: np.ndarray, cfg: dict, seed: int
     scorer.calibration["linkage_threshold"] = best["linkage_threshold"]
     scorer.calibration["threshold_at_grid_edge"] = bool(best["threshold"] in (min(grid), max(grid)))
     best_pred = _cluster(scorer, len(labels), edges, probs, best["threshold"], best["linkage_threshold"], cfg, seed)
+    merge_diag = {}
+    if cfg.get("merge_pass"):
+        merge_cal, merge_diag, merged = _fit_merge(scorer, labels, best_pred, edges, probs, cfg, seed)
+        scorer.calibration["merge"] = merge_cal
+        if merge_cal["threshold"] is not None:
+            best = {**best, **clustering_metrics(labels, merged)}
+            best_pred = merged
     diagnostics = {
         "candidate_pairs": int(len(edges)),
         "candidate_positive_rate": float(same.mean()),
@@ -148,8 +162,43 @@ def fit_calibration(scorer: PairScorer, labels: np.ndarray, cfg: dict, seed: int
         "edge_same": same,
         "edge_features": feats,
         "neighbors": neighbors,
+        **merge_diag,
     }
     return scorer.calibration, diagnostics
+
+
+def _merge_probs(merge_cal: dict, features: np.ndarray) -> np.ndarray:
+    logits = features @ np.asarray(merge_cal["weights"]) + merge_cal["bias"]
+    return 1.0 / (1.0 + np.exp(-logits))
+
+
+def _fit_merge(scorer: PairScorer, labels: np.ndarray, base_pred: np.ndarray, edges: np.ndarray, probs: np.ndarray,
+               cfg: dict, seed: int) -> tuple[dict, dict, np.ndarray]:
+    """Cluster-level merge model and threshold, fitted on the labelled validation clustering."""
+    pairs, feats = cluster_pair_features(base_pred, edges, probs, scorer.z_inv, scorer.prob,
+                                         int(cfg.get("max_check_pairs", 32)), seed)
+    off = {"weights": None, "bias": None, "features": MERGE_FEATURES, "threshold": None}
+    base = clustering_metrics(labels, base_pred)
+    sweep = [{"merge_threshold": None, **base}]
+    if len(pairs) == 0:
+        return off, {"merge_sweep": sweep, "merge_pairs": 0}, base_pred
+    majority = pd.Series(labels).groupby(base_pred).agg(lambda s: s.value_counts().idxmax()).to_numpy()
+    same = (majority[pairs[:, 0]] == majority[pairs[:, 1]]).astype(int)
+    diag = {"merge_pairs": int(len(pairs)), "merge_positive_rate": float(same.mean()), "merge_sweep": sweep}
+    if same.min() == same.max():
+        return off, diag, base_pred
+    model = LogisticRegression(class_weight="balanced", max_iter=1000).fit(feats, same)
+    merge_cal = {"weights": model.coef_[0].tolist(), "bias": float(model.intercept_[0]), "features": MERGE_FEATURES}
+    mprobs = _merge_probs(merge_cal, feats)
+    diag["merge_pair_auc"] = float(roc_auc_score(same, mprobs))
+    preds = {}
+    for t in [float(t) for t in cfg.get("merge_threshold_grid", [0.5, 0.6, 0.7, 0.8, 0.9, 0.95])]:
+        preds[t] = merge_clusters(base_pred, pairs, mprobs, t)
+        sweep.append({"merge_threshold": t, **clustering_metrics(labels, preds[t])})
+    best = max(sweep, key=lambda row: row["bcubed_f1"])  # first maximum: "no merge" wins ties
+    merge_cal["threshold"] = best["merge_threshold"]
+    merged = base_pred if best["merge_threshold"] is None else preds[best["merge_threshold"]]
+    return merge_cal, diag, merged
 
 
 def _candidate_recall(labels: np.ndarray, edges: np.ndarray) -> float:
@@ -170,4 +219,10 @@ def cluster_with_scorer(scorer: PairScorer, cfg: dict, seed: int = 0) -> tuple[n
     probs = scorer.prob(edges[:, 0], edges[:, 1])
     labels = _cluster(scorer, len(scorer.z_inv), edges, probs, cal["threshold"], cal.get("linkage_threshold"),
                       {**cfg, "linkage_check": cal.get("linkage_check", cfg.get("linkage_check", "average"))}, seed)
+    merge = cal.get("merge") or {}
+    if merge.get("threshold") is not None:
+        pairs, feats = cluster_pair_features(labels, edges, probs, scorer.z_inv, scorer.prob,
+                                             int(cfg.get("max_check_pairs", 32)), seed)
+        if len(pairs):
+            labels = merge_clusters(labels, pairs, _merge_probs(merge, feats), merge["threshold"])
     return labels, {"edges": edges, "edge_probs": probs, "neighbors": neighbors}

@@ -29,13 +29,14 @@ methods:
   - graph                          # cosine + energy (needs the discrimination head)
   - graph_cosine                   # ablation: cosine only
   - graph_energy                   # ablation: energy only (same kNN candidates)
+  - graph_merge                    # graph + cluster-level merge pass (calibrated on val; off if it does not help there)
   - hdbscan
   - kmeans_oracle                  # DIAGNOSTIC ONLY: is given the true number of products; not open-world
 
 calibration:
   split: val
   max_skus: null
-  max_images_per_sku: 10
+  max_images_per_sku: 100          # was 10; denser validation clusters calibrate better (EXPERIMENTS.md, E10)
 
 # Never a split listed in corpora (enforced). The weights and threshold(s) are fitted here only.
 corpora:                           # nested subsets of the test split; test_all = every test SKU, <= 20 images each
@@ -49,7 +50,8 @@ clustering:
   mutual: false
   linkage_check: average
   max_check_pairs: 32
-  threshold_grid: [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+  threshold_grid: [0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]   # 100/SKU calibration picks 0.15
+  merge_threshold_grid: [0.5, 0.6, 0.7, 0.8, 0.9, 0.95]   # graph_merge only
   hdbscan:
     min_cluster_size: 2
     min_samples: null

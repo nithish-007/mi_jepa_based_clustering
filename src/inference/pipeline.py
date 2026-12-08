@@ -3,6 +3,7 @@
 graph          kNN candidates + calibrated P(same) from cosine and energy + union-find  (proposed)
 graph_cosine   same graph, but P(same) from cosine only                                 (ablation: no EBM)
 graph_energy   same graph, but P(same) from the energy only                             (ablation: EBM alone)
+graph_merge    graph + cluster-level merge pass calibrated on validation                (against over-segmentation)
 hdbscan        density clustering on z_inv                                              (baseline)
 kmeans_oracle  k-means given the true number of products         (DIAGNOSTIC ONLY: not open-world)
 
@@ -17,7 +18,9 @@ from src.inference.clustering import hdbscan_cluster, kmeans_cluster
 from src.inference.embedding import LoadedModel
 from src.inference.scoring import PairScorer, cluster_with_scorer, fit_calibration
 
-GRAPH_FEATURES = {"graph": "cosine+energy", "graph_cosine": "cosine", "graph_energy": "energy"}
+GRAPH_FEATURES = {"graph": "cosine+energy", "graph_cosine": "cosine", "graph_energy": "energy",
+                  "graph_merge": "cosine+energy"}
+MERGE_METHODS = {"graph_merge"}
 GRAPH_METHODS = tuple(GRAPH_FEATURES)
 
 
@@ -37,7 +40,7 @@ def make_scorer(method: str, model: LoadedModel, embeddings: dict, calibration: 
 
 def calibrate(method: str, model: LoadedModel, val_embeddings: dict, val_labels: np.ndarray, cfg: dict, seed: int):
     scorer = make_scorer(method, model, val_embeddings, candidate_embedding=cfg.get("candidate_embedding", "z_inv"))
-    return fit_calibration(scorer, val_labels, cfg, seed)
+    return fit_calibration(scorer, val_labels, {**cfg, "merge_pass": method in MERGE_METHODS}, seed)
 
 
 def predict(method: str, model: LoadedModel, embeddings: dict, cfg: dict, seed: int,

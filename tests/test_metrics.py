@@ -98,6 +98,51 @@ class ClusteringTests(unittest.TestCase):
         pred = graph_cluster(20, edges, probs, 0.5, lambda i, j: (z[i] * z[j]).sum(1))
         self.assertAlmostEqual(clustering_metrics(labels, pred)["bcubed_f1"], 1.0)
 
+    def test_merge_clusters_joins_fragments_but_does_not_chain(self):
+        from src.inference.clustering import merge_clusters
+
+        fragments = np.repeat(np.arange(4), 2)
+        pairs = np.array([[0, 1], [1, 2], [2, 3]])
+        pred = merge_clusters(fragments, pairs, np.array([0.9, 0.6, 0.9]), 0.8)
+        self.assertEqual(len(np.unique(pred)), 2)  # 0+1 and 2+3; the weak 1-2 link is not used
+        self.assertEqual(pred[0], pred[2])
+        # {0,1} + {2}: the strong 1-2 pair alone would merge; a weak 0-2 pair vetoes it (average linkage)
+        pairs = np.array([[0, 1], [1, 2], [0, 2]])
+        chained = merge_clusters(fragments[:6], pairs, np.array([0.9, 0.85, 0.1]), 0.8)
+        self.assertEqual(len(np.unique(chained)), 2)
+        self.assertNotEqual(chained[0], chained[4])
+
+    def test_merge_pass_is_fitted_on_validation_and_never_worse_there(self):
+        import inspect
+
+        from src.inference.scoring import PairScorer, cluster_with_scorer, fit_calibration
+
+        rng = np.random.default_rng(0)
+        products, views, per_view = 6, 2, 8
+        product = np.repeat(np.arange(products), views * per_view)
+        view = np.repeat(np.arange(products * views), per_view)
+        z = np.eye(products, 32)[product] + 0.9 * np.eye(products * views, 32, k=products)[view] \
+            + 0.08 * rng.normal(size=(len(product), 32))
+        z /= np.linalg.norm(z, axis=1, keepdims=True)
+        cfg = {"k_neighbors": 20, "linkage_check": "average", "max_check_pairs": 16,
+               "threshold_grid": [0.97], "merge_pass": True, "merge_threshold_grid": [0.3, 0.5, 0.7, 0.9]}
+        # a strict first pass splits every product into its two views; the merge pass must rejoin them
+        cal, diag = fit_calibration(PairScorer(z, features="cosine"), product, cfg)
+        base = diag["merge_sweep"][0]
+        self.assertIsNone(base["merge_threshold"])
+        self.assertLess(base["bcubed_f1"], 0.8)
+        self.assertIsNotNone(cal["merge"]["threshold"])
+        self.assertGreater(diag["best"]["bcubed_f1"], base["bcubed_f1"])
+        # when the first pass is already right the pass switches itself off ("no merge" wins ties)
+        easy, _ = fit_calibration(PairScorer(z, features="cosine"), product, {**cfg, "threshold_grid": [0.5]})
+        self.assertIsNone(easy["merge"]["threshold"])
+        self.assertNotIn("labels", inspect.signature(cluster_with_scorer).parameters)
+        test = PairScorer(z, features="cosine", calibration=cal)
+        pred, _ = cluster_with_scorer(test, cfg)
+        again, _ = cluster_with_scorer(PairScorer(z, features="cosine", calibration=cal), cfg)
+        self.assertTrue(np.array_equal(pred, again))  # deterministic
+        self.assertAlmostEqual(clustering_metrics(product, pred)["bcubed_f1"], diag["best"]["bcubed_f1"], places=6)
+
     def test_folders_are_numbered_by_size_and_overwrite_is_guarded(self):
         labels = np.array([3, 3, 1, 1, 1, 7, 9])
         self.assertEqual(list(folder_names(labels, "unassigned")), ["2", "2", "1", "1", "1", "unassigned", "unassigned"])

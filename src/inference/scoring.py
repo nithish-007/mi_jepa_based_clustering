@@ -16,6 +16,9 @@ clustering: each pair of first-pass clusters joined by a candidate edge is label
 product" when the two clusters' majority SKUs agree, a class-balanced logistic regression is fit
 on ``MERGE_FEATURES``, and the merge threshold is chosen by validation B-cubed F1 (with "no merge"
 as a candidate, so the pass is switched off when it does not help on validation).
+With ``merge_max_rounds: R > 1`` the merge can be repeated: features are recomputed on the merged
+clusters and the same merge model is applied again, until nothing merges or R rounds are done.
+The number of rounds is chosen jointly with the merge threshold on validation (fewest rounds win ties).
 """
 from __future__ import annotations
 
@@ -172,12 +175,37 @@ def _merge_probs(merge_cal: dict, features: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-logits))
 
 
+def _merge_round(scorer: PairScorer, labels: np.ndarray, edges: np.ndarray, probs: np.ndarray, merge_cal: dict,
+                 threshold: float, cfg: dict, seed: int) -> np.ndarray:
+    """One cluster-level merge round on the current clustering. Label-free."""
+    pairs, feats = cluster_pair_features(labels, edges, probs, scorer.z_inv, scorer.prob,
+                                         int(cfg.get("max_check_pairs", 32)), seed)
+    if len(pairs) == 0:
+        return labels
+    return merge_clusters(labels, pairs, _merge_probs(merge_cal, feats), threshold)
+
+
+def apply_merge(scorer: PairScorer, labels: np.ndarray, edges: np.ndarray, probs: np.ndarray, merge_cal: dict,
+                cfg: dict, seed: int = 0) -> np.ndarray:
+    """Apply a frozen merge calibration: ``rounds`` rounds (default 1), stopping early at a fixed point."""
+    for _ in range(int(merge_cal.get("rounds", 1))):
+        merged = _merge_round(scorer, labels, edges, probs, merge_cal, merge_cal["threshold"], cfg, seed)
+        if merged.max() == labels.max():  # nothing merged: later rounds would be identical
+            break
+        labels = merged
+    return labels
+
+
 def _fit_merge(scorer: PairScorer, labels: np.ndarray, base_pred: np.ndarray, edges: np.ndarray, probs: np.ndarray,
                cfg: dict, seed: int) -> tuple[dict, dict, np.ndarray]:
-    """Cluster-level merge model and threshold, fitted on the labelled validation clustering."""
+    """Cluster-level merge model, threshold and number of rounds, fitted on the labelled validation clustering.
+
+    The merge model is fitted once, on the cluster pairs of the first-pass clustering; later rounds
+    reuse it on features recomputed from the merged clusters.
+    """
     pairs, feats = cluster_pair_features(base_pred, edges, probs, scorer.z_inv, scorer.prob,
                                          int(cfg.get("max_check_pairs", 32)), seed)
-    off = {"weights": None, "bias": None, "features": MERGE_FEATURES, "threshold": None}
+    off = {"weights": None, "bias": None, "features": MERGE_FEATURES, "threshold": None, "rounds": 0}
     base = clustering_metrics(labels, base_pred)
     sweep = [{"merge_threshold": None, **base}]
     if len(pairs) == 0:
@@ -191,13 +219,23 @@ def _fit_merge(scorer: PairScorer, labels: np.ndarray, base_pred: np.ndarray, ed
     merge_cal = {"weights": model.coef_[0].tolist(), "bias": float(model.intercept_[0]), "features": MERGE_FEATURES}
     mprobs = _merge_probs(merge_cal, feats)
     diag["merge_pair_auc"] = float(roc_auc_score(same, mprobs))
+    sweep[0]["merge_rounds"] = 0
+    max_rounds = max(1, int(cfg.get("merge_max_rounds", 1)))
     preds = {}
     for t in [float(t) for t in cfg.get("merge_threshold_grid", [0.5, 0.6, 0.7, 0.8, 0.9, 0.95])]:
-        preds[t] = merge_clusters(base_pred, pairs, mprobs, t)
-        sweep.append({"merge_threshold": t, **clustering_metrics(labels, preds[t])})
-    best = max(sweep, key=lambda row: row["bcubed_f1"])  # first maximum: "no merge" wins ties
+        current = merge_clusters(base_pred, pairs, mprobs, t)  # round 1 reuses the fitted features
+        for r in range(1, max_rounds + 1):
+            if r > 1:
+                merged = _merge_round(scorer, current, edges, probs, merge_cal, t, cfg, seed)
+                if merged.max() == current.max():  # fixed point: more rounds change nothing
+                    break
+                current = merged
+            preds[(t, r)] = current
+            sweep.append({"merge_threshold": t, "merge_rounds": r, **clustering_metrics(labels, current)})
+    best = max(sweep, key=lambda row: row["bcubed_f1"])  # first maximum: "no merge", then fewest rounds win ties
     merge_cal["threshold"] = best["merge_threshold"]
-    merged = base_pred if best["merge_threshold"] is None else preds[best["merge_threshold"]]
+    merge_cal["rounds"] = best["merge_rounds"]
+    merged = base_pred if best["merge_threshold"] is None else preds[(best["merge_threshold"], best["merge_rounds"])]
     return merge_cal, diag, merged
 
 
@@ -221,8 +259,5 @@ def cluster_with_scorer(scorer: PairScorer, cfg: dict, seed: int = 0) -> tuple[n
                       {**cfg, "linkage_check": cal.get("linkage_check", cfg.get("linkage_check", "average"))}, seed)
     merge = cal.get("merge") or {}
     if merge.get("threshold") is not None:
-        pairs, feats = cluster_pair_features(labels, edges, probs, scorer.z_inv, scorer.prob,
-                                             int(cfg.get("max_check_pairs", 32)), seed)
-        if len(pairs):
-            labels = merge_clusters(labels, pairs, _merge_probs(merge, feats), merge["threshold"])
+        labels = apply_merge(scorer, labels, edges, probs, merge, cfg, seed)
     return labels, {"edges": edges, "edge_probs": probs, "neighbors": neighbors}

@@ -76,6 +76,7 @@ def run_variant(variant: dict, model, val_emb: dict, val_labels: np.ndarray, cor
             "model": model.name, "variant": variant["name"], "corpus": name, "seconds": round(seconds, 2),
             "threshold": calibration["threshold"], "linkage_threshold": calibration.get("linkage_threshold"),
             "merge_threshold": (calibration.get("merge") or {}).get("threshold"),
+            "merge_rounds": (calibration.get("merge") or {}).get("rounds"),
             "val_bcubed_f1": diag["best"]["bcubed_f1"], "val_pair_auc": diag["pair_auc"],
             **clustering_metrics(labels, pred), **open_world_metrics(labels, pred, extra["edges"]),
         })

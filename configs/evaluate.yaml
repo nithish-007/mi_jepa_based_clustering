@@ -52,6 +52,7 @@ clustering:
   max_check_pairs: 32
   threshold_grid: [0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]   # 100/SKU calibration picks 0.15
   merge_threshold_grid: [0.5, 0.6, 0.7, 0.8, 0.9, 0.95]   # graph_merge only
+  merge_max_rounds: 5              # graph_merge: repeat the merge on merged clusters; rounds chosen on val (EXPERIMENTS.md, E14)
   hdbscan:
     min_cluster_size: 2
     min_samples: null

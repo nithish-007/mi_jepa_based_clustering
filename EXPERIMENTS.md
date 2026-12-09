@@ -16,27 +16,28 @@ The results come from `mlflow.db`, `results/**/audit.csv`, `results/evaluation_*
 
 **Task.** Group product images into one cluster per product (SKU) without knowing how many products there are. The test products never appear in training (open-world). The dataset is RP2K, split by SKU: 1,671 training, 358 validation and 358 test products.
 
-**Main result.** Every number below is calibrated on the validation split only and applied unchanged to test. The trained-model rows are the mean over 3 training seeds, with [min–max] across seeds (§7.12).
+**Main result.** Every number below is calibrated on the validation split only and applied unchanged to test. The trained-model rows are the mean over 3 training seeds, with [min–max] across seeds (§7.12, §7.15).
 
 | Pipeline | test_100 B³-F1 | test_250 | test_all (≤20 img/SKU) | **test_full (43,112 images)** |
 |---|---|---|---|---|
 | Frozen DINOv2 ViT-S/14, cosine graph, same 100/SKU calibration as the final pipeline | 0.742 | 0.670 | 0.617 | 0.620 |
 | 4 blocks + SupCon + EBM + I-JEPA, original graph clustering | 0.923 | 0.887 | 0.867 | 0.858 [0.842–0.873] |
 | 4 blocks + SupCon + EBM, no I-JEPA, original graph clustering | 0.909 | 0.876 | 0.858 | 0.849 [0.847–0.854] |
-| **4 blocks + SupCon + EBM, no I-JEPA, + 100/SKU calibration + merge pass (final)** | **0.945** | **0.913** | **0.872** | **0.881 [0.868–0.903]** |
-| Same, with I-JEPA | 0.947 | 0.911 | 0.880 | 0.883 [0.875–0.891] |
+| 4 blocks + SupCon + EBM, no I-JEPA, + 100/SKU calibration + merge pass (1 round, §7.12) | 0.945 | 0.913 | 0.872 | 0.881 [0.868–0.903] |
+| **Same, with up to 5 merge rounds chosen on validation (final, §7.15)** | **0.952** | **0.920** | **0.874** | **0.887 [0.874–0.911]** |
+| Final pipeline with I-JEPA | 0.953 | 0.919 | 0.881 | 0.890 [0.882–0.900] |
 
 **Conclusions.** Full evidence is in §7 and §8.
-1. **Fine-tuning helps a lot.** On the full test set (43,112 images, 358 unseen products), B³-F1 rises from 0.620 (frozen DINOv2, same calibration) to 0.881 with the final pipeline (3-seed mean).
-   - The single model chosen on validation (`full_b4_nojepa_s1`) scores 0.903 (§7.13).
-   - The original reported checkpoint scored 0.845 on test_all, against 0.872 now (3-seed mean).
+1. **Fine-tuning helps a lot.** On the full test set (43,112 images, 358 unseen products), B³-F1 rises from 0.620 (frozen DINOv2, same calibration) to 0.887 with the final pipeline (3-seed mean).
+   - The single model chosen on validation (`full_b4_nojepa_s1`) scores 0.911 (§7.15).
+   - The original reported checkpoint scored 0.845 on test_all, against 0.874 now (3-seed mean).
 2. **The clustering stage had the second-largest lever.** Two changes, both selected on validation only:
    - calibrating on 100 instead of 10 images per validation product;
-   - a learned cluster-level merge pass.
+   - a learned cluster-level merge pass, which since §7.15 is repeated for up to 5 rounds on the merged clusters.
 
-   Together they raise test_full B³ by **+0.025 to +0.032** on average, in both designs and all 3 seeds. Over-segmentation drops sharply: split products fall from 66–68% to 54–55%, fragments per product from 4.5–4.6 to 2.8–2.9, and predicted clusters from about 1,390–1,445 to about 780–800. Precision costs only −0.016.
+   The first two together raise test_full B³ by **+0.025 to +0.032** on average, in both designs and all 3 seeds. Merge rounds add another **+0.006 to +0.008** on average (in all 9 trained models on test_full). Over-segmentation drops sharply: split products fall from 66–68% to 54–55%, fragments per product from 4.5–4.6 to 2.8–2.9, and predicted clusters from about 1,390–1,445 to about 780–800. Precision costs only −0.016. With rounds, fragments fall further to 2.6 and predicted clusters to 679 (§7.15).
 3. **I-JEPA is not worth its cost.**
-   - Across 3 seeds it gives +0.002 to +0.005 on validation, and +0.001 on test_full under the final pipeline. The per-seed sign varies.
+   - Across 3 seeds it gives +0.002 to +0.005 on validation, and +0.001 to +0.003 on test_full under the final pipeline (1 round / rounds). The per-seed sign varies.
    - It needs 2× the VRAM (3.0 vs 1.55 GB) and 1.4× the training time.
    - Its backbone gradient is 10–55× smaller than SupCon's and EBM's and unrelated to them in direction (cosine about 0).
    - **The final design drops I-JEPA.**
@@ -180,7 +181,8 @@ The reference is the **original DINOv2**. It is separate from the I-JEPA EMA tar
    - On **validation**, a cluster pair is labelled "same product" when the two clusters' majority SKUs agree. A class-balanced logistic regression is fitted on these pairs.
    - The merge threshold is chosen by validation B³-F1 from {0.5, 0.6, 0.7, 0.8, 0.9, 0.95}. "No merge" is also a candidate and wins ties, so the pass switches itself off when it doesn't help on validation.
    - At test time, cluster pairs are merged with union-find in descending probability. Here too, an average-linkage check over fragment pairs stops one strong pair from chaining two products.
-   - Code: `cluster_pair_features` and `merge_clusters` in `src/inference/clustering.py`; `_fit_merge` in `src/inference/scoring.py`.
+   - **Merge rounds** (`merge_max_rounds`, new in E14; final pipeline: up to 5). After a round, the features are recomputed on the merged clusters and the same merge model is applied again, until nothing merges or the limit is reached. Merging grows clusters, so a fragment whose edges to its product's main cluster were too few or too weak can pass in a later round. The number of rounds is chosen on validation jointly with the merge threshold; fewer rounds win ties, and one round is always a candidate.
+   - Code: `cluster_pair_features` and `merge_clusters` in `src/inference/clustering.py`; `_fit_merge` and `apply_merge` in `src/inference/scoring.py`.
 6. **Baselines.**
    - HDBSCAN.
    - k-means with the true K (`kmeans_oracle`). This is diagnostic only: it uses the number of test products, and every row records `uses_true_k`.
@@ -249,8 +251,8 @@ The changes are grouped by area. The existing folder layout, MLflow logging, ear
 - Calibration stores its k, mutual-kNN setting, linkage mode, a separate linkage threshold and a flag for a threshold at the grid edge.
 - Energy-only graph method.
 - `test_full` corpus.
-- Cluster-level merge pass, plus the `graph_merge` method in `evaluate.py`.
-- `configs/evaluate.yaml` defaults to the final pipeline: calibration on 100 validation images per SKU, a threshold grid starting at 0.05, and `graph_merge`.
+- Cluster-level merge pass, plus the `graph_merge` method in `evaluate.py`; repeated merge rounds (`merge_max_rounds`) chosen on validation.
+- `configs/evaluate.yaml` defaults to the final pipeline: calibration on 100 validation images per SKU, a threshold grid starting at 0.05, and `graph_merge` with up to 5 merge rounds.
 
 **Scripts**
 - `scripts/diagnose_gradients.py`.
@@ -259,13 +261,14 @@ The changes are grouped by area. The existing folder layout, MLflow logging, ear
 - `scripts/summarize_seeds.py`: mean/min/max over seeds per design, variant and corpus, plus per-seed differences between designs.
 
 ### Tests
-**39 tests pass.** They cover:
+**40 tests pass.** They cover:
 - the reference: outside the module tree, exact suffix, unchanged while training, prefix-mismatch detection, cache fingerprint and resume;
 - gradient routing per loss, I-JEPA stop-gradient, diagnostics leaving gradients unchanged, per-loss gradients summing to the total;
 - PCGrad;
 - SupCon checked against a brute-force reference implementation;
 - open-world metrics, graph clustering never seeing labels or K, the calibration-split guard;
 - the merge pass: it rejoins fragments, an average-linkage veto blocks chaining, it switches itself off when the first pass is already right, and it is deterministic and label-free at test time;
+- merge rounds: the multi-round sweep is never worse on validation than one round, the frozen calibration reproduces the validation result, and extra rounds change nothing at a fixed point;
 - config inheritance;
 - end-to-end training and resume (top-3 checkpoints, RNG state restored, epoch count).
 
@@ -298,6 +301,7 @@ The changes are grouped by area. The existing folder layout, MLflow logging, ear
 | E11 | Cluster-level merge pass and denser calibration, 6 models × 4 corpora | `results/audit_final/` (`audit.csv`, `seed_summary.csv`, `seed_pairs.csv`) | 7.12 |
 | E12 | Final evaluation of the chosen pipeline | `results/final/` | 7.13 |
 | E13 | Energy-head dropout 0.1 at full length (3 seeds) | MLflow `full_b4_nojepa_drop0.1{,_s1,_s2}`; rows in `results/audit_final/audit.csv` (`configs/audit_dropout.yaml`); `results/dropout/` | 7.14 |
+| E14 | Fragment reachability diagnostics; repeated merge rounds (9 models) and final evaluation with rounds | `configs/audit_rounds.yaml` → `results/audit_final/audit.csv`; `results/final_rounds/`; `results/rounds/` | 7.15 |
 
 Mapping to the ablation list:
 
@@ -746,7 +750,7 @@ Run once with `scripts/evaluate.py` into `results/final/`. It reproduces the cor
 
 **Readings.**
 - The chosen model is the best of three seeds on validation, and it is also the best on test (0.903 on test_full). This single number is therefore optimistic.
-- **The 3-seed mean, 0.881 [0.868–0.903], is the result to quote** for the pipeline (§7.12).
+- **The 3-seed mean, 0.881 [0.868–0.903], is the result to quote** for the pipeline (§7.12). Superseded by merge rounds: 0.887 [0.874–0.911] (§7.15).
 - Against frozen DINOv2 under identical calibration, test_full B³ rises from 0.620 to 0.881 (3-seed mean).
 - With 100/SKU calibration, cosine alone almost matches cosine+energy on the dense corpora (test_100, test_250). It stays clearly behind on test_all (−0.034) and test_full (−0.031).
 
@@ -804,20 +808,102 @@ Error profile on test_full (3-seed mean, final pipeline):
 - Dropout makes the model slightly more conservative. It has higher precision (+0.008) and lower recall (−0.011), with about 100 more predicted clusters and more split products (0.579 vs 0.541). The net effect on B³ is about zero.
 - The merge pass behaves the same on these models. It chose a merge threshold of 0.8 for all 3, raised validation B³ by +0.014 on average, and on test raised B³ in 12 of 12 model × corpus cases (+0.012 to +0.021 over the 100/SKU calibration without merge). The clustering-stage result of §7.12 therefore holds on a third set of models.
 
+### 7.15 E14 — Reaching the remaining fragments: centroid candidates vs repeated merge rounds
+**Question.** After the merge pass, products are still split into 2.9 clusters on average on test_full (§7.12). Which of the remaining fragments can still be reached, and how?
+
+**Diagnostic 1: cluster-level (centroid kNN) candidates.** Scratch analysis on the cached embeddings of `full_b4_nojepa{,_s1,_s2}`, using the final calibration (100/SKU, merge pass):
+- In the first-pass clustering, 9.5–13.1% of test_full images (8.7–11.5% on validation) lie outside their product's largest cluster. 77–80% of that fragment mass (72–73% on validation) has a direct candidate edge to the main cluster. The merge pass can only see these.
+- For the 20–28% that has no edge, the main cluster is the **nearest** centroid in only 5–9% of cases on test (9–17% on validation). It is among the 10 nearest centroids in 24–36% of cases on test (34–50% on validation).
+- Adding the 10 nearest centroids as candidates would add 6,600–7,900 cluster pairs on test_full, on top of the 3,100–3,800 edge-linked pairs, and nearly all of them are negatives.
+- Best case: if every reachable fragment were merged perfectly, about 1% of images would move, for a B³ gain of roughly +0.005 at most, with false merges certain. **Not implemented.**
+
+**Diagnostic 2: what the merge pass leaves behind.** After one merge round on test_full:
+- 7.8–11.0% of images are still in fragments, and 78–83% of that mass still has a direct edge to its product's main cluster.
+- Among same-product cluster pairs linked by an edge, the merge probability recomputed on the merged clusters is above the 0.8 threshold for 64–94 pairs (10–15%). Merging grew the clusters, so features such as edge counts and average linkage changed.
+- So many fragments are reachable, and a second application of the same merge model can take them. This motivated **merge rounds** (§3.5).
+
+**Method.** `merge_max_rounds: 5`. The merge model is fitted once on the first-pass validation cluster pairs. Each further round recomputes the features on the merged clusters and merges again, stopping early when nothing merges. The threshold and the number of rounds are chosen jointly on validation, with fewer rounds winning ties.
+
+**Decision rule**, fixed before the audit: one round is always a candidate, so validation B³ can't get worse. Adopt only if validation picks more than one round **and** gains, in all 3 seeds of the final design.
+
+**Audit:** `configs/audit_rounds.yaml`, variant `cosine+energy_cal100_merge_rounds`, all 9 trained models, about 45 min. Rows are appended to `results/audit_final/audit.csv`; the earlier table is kept as `results/rounds/audit_before.csv`.
+
+Validation (chosen threshold 0.8 in all 9):
+
+| Model | val B³, 1 round | val B³, rounds | Rounds chosen |
+|---|---|---|---|
+| `full_b4_nojepa` | 0.8720 | 0.8747 | 2 |
+| `full_b4_nojepa_s1` | 0.8785 | 0.8826 | 3 |
+| `full_b4_nojepa_s2` | 0.8708 | 0.8774 | 5 |
+| `full_b4_v2` / `_s1` / `_s2` | 0.8831 / 0.8745 / 0.8789 | 0.8853 / 0.8773 / 0.8834 | 5 / 4 / 5 |
+| `full_b4_nojepa_drop0.1` / `_s1` / `_s2` | 0.8766 / 0.8770 / 0.8598 | 0.8826 / 0.8830 / 0.8638 | 5 / 5 / 5 |
+
+- **The rule holds:** for the final design, validation picks 2, 3 and 5 rounds and gains +0.003, +0.004 and +0.007. Over all 9 models the gain is +0.002 to +0.007. **Merge rounds are adopted.**
+- 6 of 9 models chose 5 rounds, the top of the allowed range. A validation-only sweep of up to 12 rounds on the final-design seeds shows the curve flattening after 3–5 rounds. Allowing more than 5 rounds adds at most +0.0011 on validation, so the cap stays at 5.
+
+Test B³-F1, mean [min–max] over 3 seeds:
+
+| Design | Variant | test_100 | test_250 | test_all | test_full |
+|---|---|---|---|---|---|
+| no I-JEPA (final) | 1 round | 0.945 [0.933–0.952] | 0.913 [0.901–0.926] | 0.872 [0.865–0.883] | 0.881 [0.868–0.903] |
+| no I-JEPA (final) | **rounds** | **0.952** [0.944–0.957] | **0.920** [0.910–0.934] | **0.874** [0.868–0.885] | **0.887** [0.874–0.911] |
+| I-JEPA | 1 round | 0.947 [0.935–0.954] | 0.911 [0.903–0.916] | 0.880 [0.870–0.887] | 0.883 [0.875–0.891] |
+| I-JEPA | rounds | 0.953 [0.942–0.959] | 0.919 [0.911–0.923] | 0.881 [0.869–0.888] | 0.890 [0.882–0.900] |
+| no I-JEPA + dropout | 1 round | 0.946 [0.942–0.949] | 0.911 [0.903–0.922] | 0.870 [0.864–0.877] | 0.880 [0.868–0.893] |
+| no I-JEPA + dropout | rounds | 0.954 [0.951–0.958] | 0.921 [0.912–0.932] | 0.873 [0.866–0.880] | 0.888 [0.874–0.901] |
+
+- Rounds improve **35 of 36** model × corpus cases, by up to +0.011. The exception is `full_b4_v2_s2` on test_all, at −0.0001. On test_full the gain is +0.0025 to +0.0108, in all 9 models.
+- The gain is smallest on test_all, which has at most 20 images per product and therefore small clusters with few edges between fragments. It is largest on the dense corpora.
+
+Error profile on test_full, final design (3-seed mean):
+
+| Variant | B³ P | B³ R | False-merge | False-split | Frag/SKU | Pred clusters (true 358) | NMI | ARI |
+|---|---|---|---|---|---|---|---|---|
+| 1 round | 0.910 | 0.855 | 0.283 | 0.541 | 2.89 | 799 | 0.951 | 0.851 |
+| rounds | 0.907 | 0.868 | 0.312 | 0.524 | 2.58 | 679 | 0.954 | 0.859 |
+
+The trade is the expected one: recall +0.013 against precision −0.003. Predicted clusters fall by 120, but the false-merge rate rises (0.28 → 0.31). The precision-side counterpart, a purity check, is now the next lever (§10).
+
+**Earlier decisions, rechecked under rounds** (validation means over 3 seeds):
+- Dropout: 0.8765 vs 0.8782 without. It is still lower, so still not adopted.
+- I-JEPA: 0.8820 vs 0.8782 (+0.004). On test_full it scores 0.890 vs 0.887 and is ahead in 2 of 3 seeds, the same picture as §7.12. That is not enough to pay for 2× VRAM and 1.4× training time, so the design is unchanged.
+- The chosen model is unchanged too: `full_b4_nojepa_s1` is still the best of its design on validation (0.8826).
+
+**Final evaluation with rounds** (`results/final_rounds/`, `scripts/evaluate.py`, `full_b4_nojepa_s1`):
+
+Calibration chose a first-pass threshold of 0.15, a merge threshold of 0.8 and 3 rounds. Every number matches the corresponding `audit_final` row exactly. The `graph` rows match §7.13 exactly as well.
+
+| Corpus | Method | Images | B³-F1 | B³ P | B³ R | NMI | ARI | False-merge | False-split | Frag/SKU | Pred / true clusters |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| test_100 | graph (cos+E) | 15,099 | 0.937 | 0.990 | 0.890 | 0.962 | 0.950 | 0.103 | 0.640 | 3.99 | 378 / 100 |
+| test_100 | graph_merge, 1 round (§7.13) | 15,099 | 0.952 | 0.988 | 0.919 | 0.974 | 0.964 | 0.159 | 0.470 | 2.31 | 203 / 100 |
+| test_100 | **graph_merge, rounds (final)** | 15,099 | **0.957** | 0.987 | 0.928 | 0.977 | 0.968 | 0.170 | 0.440 | 2.03 | 175 / 100 |
+| test_250 | graph (cos+E) | 31,194 | 0.911 | 0.963 | 0.864 | 0.956 | 0.925 | 0.159 | 0.620 | 4.08 | 924 / 250 |
+| test_250 | graph_merge, 1 round | 31,194 | 0.926 | 0.959 | 0.895 | 0.966 | 0.942 | 0.234 | 0.528 | 2.66 | 543 / 250 |
+| test_250 | **graph_merge, rounds (final)** | 31,194 | **0.934** | 0.958 | 0.911 | 0.970 | 0.951 | 0.253 | 0.488 | 2.38 | 472 / 250 |
+| test_all | graph (cos+E) | 5,858 | 0.870 | 0.889 | 0.852 | 0.961 | 0.808 | 0.156 | 0.483 | 1.90 | 598 / 358 |
+| test_all | graph_merge, 1 round | 5,858 | 0.883 | 0.879 | 0.888 | 0.966 | 0.818 | 0.183 | 0.369 | 1.63 | 488 / 358 |
+| test_all | **graph_merge, rounds (final)** | 5,858 | **0.885** | 0.873 | 0.897 | 0.966 | 0.815 | 0.194 | 0.346 | 1.57 | 464 / 358 |
+| **test_full** | graph (cos+E) | 43,112 | 0.890 | 0.937 | 0.847 | 0.950 | 0.880 | 0.198 | 0.631 | 4.22 | 1,327 / 358 |
+| **test_full** | graph_merge, 1 round | 43,112 | 0.903 | 0.931 | 0.877 | 0.958 | 0.893 | 0.278 | 0.536 | 2.78 | 775 / 358 |
+| **test_full** | **graph_merge, rounds (final)** | 43,112 | **0.911** | 0.929 | 0.893 | 0.962 | 0.902 | 0.297 | 0.517 | 2.52 | 676 / 358 |
+
+As in §7.13, this single model is the best of three seeds on validation and also on test, so its numbers are optimistic. **The figure to quote is the 3-seed mean: 0.887 [0.874–0.911] on test_full.**
+
 ---
 
 ## 8. Answers to the research questions
 
 | Question | Answer | Evidence |
 |---|---|---|
-| Does fine-tuning beat frozen DINOv2? | **Yes, by a wide margin**: B³ 0.620 → 0.881 on test_full (same calibration; 3-seed mean of the final pipeline) | §7.12, §7.13 |
+| Does fine-tuning beat frozen DINOv2? | **Yes, by a wide margin**: B³ 0.620 → 0.887 on test_full (same calibration; 3-seed mean of the final pipeline) | §7.12, §7.13, §7.15 |
 | Does adaptation depth matter? | Yes. 0 → 2 → 4 trainable blocks: validation B³ 0.735 → 0.826 → 0.846 at equal budget | §7.4 |
 | Does SupCon + EBM beat either alone? | The EBM score is the key part. Energy-only ≈ cosine+energy; cosine-only is 0.03–0.04 lower. SupCon still helps the backbone and the candidate graph | §7.5, §7.8 |
 | Does I-JEPA help? | **Not enough to justify it.** Over 3 seeds: +0.003 to +0.005 validation; +0.01 on test with the original clustering, +0.001 on test_full with the final pipeline; the sign varies by seed. Its gradient is about 10–55× smaller than the others'. Costs 2× VRAM and 1.4× time. Dropped from the final design | §7.3, §7.10, §7.12 |
 | Does preservation against frozen DINOv2 help? | **No, at λ=1**: drift 0.72 → 0.94 but validation B³ −0.015. Weaker λ (0.1–0.3) not yet tested | §7.4 |
 | Is there harmful gradient conflict? Is PCGrad needed? | **No.** SupCon↔EBM conflict only at initialisation; I-JEPA is unrelated in direction (cosine about 0) | §7.3 |
-| Can the clustering stage still be improved? | **Yes, at cluster level.** Image-level graph variants (linkage, k, threshold) move B³ by ≤0.01. A learned cluster-level merge pass calibrated on dense validation clusters adds +0.025 to +0.032 on test_full, in every model | §7.6, §7.12 |
-| What is the main error mode? | **Over-segmentation**, now reduced: split SKUs on test_full fall from 66–68% to 54–55%, fragments per SKU from 4.5–4.6 to 2.8–2.9. The false-merge rate rises from 0.21 to 0.28–0.29, so the remaining trade-off is between the two | §7.9, §7.12 |
+| Can the clustering stage still be improved? | **Yes, at cluster level.** Image-level graph variants (linkage, k, threshold) move B³ by ≤0.01. A learned cluster-level merge pass calibrated on dense validation clusters adds +0.025 to +0.032 on test_full, in every model; repeating it on the merged clusters adds +0.006 to +0.008 more. Centroid-kNN candidates for the fragments with no edge are not worth it (best case about +0.005) | §7.6, §7.12, §7.15 |
+| What is the main error mode? | **Over-segmentation**, now reduced: split SKUs on test_full fall from 66–68% to 52%, fragments per SKU from 4.5–4.6 to 2.6. The false-merge rate rises from 0.20 to 0.31, so the remaining trade-off is between the two | §7.9, §7.12, §7.15 |
 | Does training longer help? | No. Plateau from about 3k steps; pair AUC declines afterwards (EBM overfits). Dropout 0.1 on the energy head removed the decline in a single-seed pilot, but **not at full length over 3 seeds**: best val B³ −0.007 on average, val −0.003 and test_full −0.001 under the final pipeline. Not adopted | §7.1, §7.7, §7.11, §7.14 |
 | Does it fit in 4 GB? | Yes. Peak reserved 3.0 GB for the full design; 1.55 GB without I-JEPA | §7.2 |
 
@@ -825,11 +911,11 @@ Error profile on test_full (3-seed mean, final pipeline):
 
 ## 9. Limitations
 
-- **Seeds.** The three full-length designs (I-JEPA, no I-JEPA, no I-JEPA + dropout) have 3 seeds each. Seed-to-seed spread on test_full is up to 0.035 B³ (0.868–0.903 for the final no-I-JEPA pipeline), so differences under about 0.01 are not meaningful. All pilots (E3, E10) are single-seed.
+- **Seeds.** The three full-length designs (I-JEPA, no I-JEPA, no I-JEPA + dropout) have 3 seeds each. Seed-to-seed spread on test_full is up to 0.037 B³ (0.874–0.911 for the final pipeline), so differences under about 0.01 are not meaningful. All pilots (E3, E10) are single-seed.
 - **Early stopping shortened two seed runs.** `full_b4_v2_s2` stopped at 9 epochs and `full_b4_nojepa_s2` at 5 (best epoch 0). Both were kept, because early stopping is part of the protocol.
 - **Short pilots.** Pilots used 2,000 steps. Rankings at that budget matched the full runs where both exist (4 blocks > 2 blocks), but this was not verified for every pilot.
 - **Preservation was tested at one weight** (λ=1, 2 blocks). Weaker weights and preservation on the 4-block design are untested.
-- **The merge pass is calibrated on a pseudo-labelling of validation clusters (majority SKU).** On very impure first-pass clusters this label is noisy. It also can't reach fragments with no candidate edge to their product's main cluster (about 22% of the fragment mass on test_full).
+- **The merge pass is calibrated on a pseudo-labelling of validation clusters (majority SKU).** On very impure first-pass clusters this label is noisy. It also can't reach fragments with no candidate edge to their product's main cluster (about 20–23% of the fragment mass on test_full). Later merge rounds reuse a merge model fitted on first-round pairs, so their features drift from its training distribution as clusters grow. Validation picks the number of rounds, which keeps this in check.
 - **Benchmark console output was not saved.** §7.2 benchmark numbers were recorded from the console during the session.
 - **Test corpora overlap.** test_20 ⊂ test_100 ⊂ test_250 ⊂ test_full, and test_all is drawn from the same 358 SKUs, so they are not independent samples.
 - **Only ViT-S/14 at 196 px was studied.** Larger backbones and resolutions were not tested because of the 4 GB budget.
@@ -842,12 +928,12 @@ The items from the previous versions of this list are done:
 - seed replicates, energy-head regularisation pilots and a cluster-level merge pass (§7.10–7.12);
 - the full-length dropout replication (§7.14). It was negative, so the training-side recipe is settled for this backbone.
 
-The largest remaining lever is the clustering stage. In order of expected value:
+The largest remaining lever is the clustering stage. Merge rounds (§7.15) took the edge-reachable part of item 1 below. In order of expected value:
 
-1. **Reach the unreachable fragments.** About 22% of the fragment mass on test_full has no candidate edge to its product's main cluster. Options:
+1. **Precision side: a per-cluster purity check.** Rounds raise the false-merge rate to 0.31 on test_full. Split clusters whose members form two dense sub-groups, or refit the merge model per round on validation. This is now the larger lever.
+2. **Reach the unreachable fragments** (lower priority after §7.15: centroid-kNN candidates reach only 24–36% of that mass, for a best case of about +0.005). About 22% of the fragment mass on test_full has no candidate edge to its product's main cluster. Options:
    - cluster-level candidates (kNN between cluster centroids);
    - test-time multi-crop embedding averaging.
-2. **Trade false merges against splits explicitly.** The merge pass raises the false-merge rate (0.21 → 0.29). A per-cluster purity check (split clusters whose members form two dense sub-groups) is the natural counterpart.
 3. **If training is revisited**, aim at the pair AUC that peaks early and then declines (epochs 2–4, §7.7, §7.14). Selecting checkpoints by pair AUC rather than B³, or using a shorter schedule, is cheaper to test than further regularisation. Every such change needs 3 seeds: single-seed pilots have not predicted full-length results (§7.14).
 4. **Optional ablation 8b:** preservation λ ∈ {0.1, 0.3} on the 4-block design. Low priority, given §7.4.
 
@@ -858,7 +944,7 @@ The largest remaining lever is the clustering stage. In order of expected value:
 ```powershell
 # environment
 .venv\Scripts\activate
-python -m unittest discover -s tests -t .                         # 39 tests
+python -m unittest discover -s tests -t .                         # 40 tests
 
 # data splits (already built: data/splits/rp2k/manifest.csv)
 # memory benchmark / gradient diagnostics
@@ -893,7 +979,11 @@ python scripts/train.py experiment.name=full_b4_nojepa_drop0.1 seed=0 trainer.ma
 python scripts/audit_clustering.py configs/audit_dropout.yaml     # appends to results/audit_final/audit.csv
 python scripts/summarize_seeds.py results/audit_final/audit.csv
 
-# final evaluation of the chosen pipeline (E12; evaluate.yaml defaults = 100/SKU calibration + graph_merge)
+# merge rounds (E14): 9-model audit, then the final evaluation with rounds (evaluate.yaml default merge_max_rounds: 5)
+python scripts/audit_clustering.py configs/audit_rounds.yaml
+python scripts/evaluate.py output_dir=results/final_rounds "methods=[graph, graph_merge]" "models=[{name: full_b4_nojepa_s1, checkpoint: best}]" "corpora=[{name: test_100, split: test, max_skus: 100, max_images_per_sku: null}, {name: test_250, split: test, max_skus: 250, max_images_per_sku: null}, {name: test_all, split: test, max_skus: null, max_images_per_sku: 20}, {name: test_full, split: test, max_skus: null, max_images_per_sku: null}]"
+
+# final evaluation of the 1-round pipeline (E12; run before merge_max_rounds existed, i.e. merge_max_rounds=1; evaluate.yaml defaults = 100/SKU calibration + graph_merge)
 python scripts/evaluate.py output_dir=results/final "methods=[graph, graph_merge, graph_cosine]" "models=[{name: full_b4_nojepa_s1, checkpoint: best}, {name: dinov2_vits14_frozen, checkpoint: null, backbone: {name: vit_small_patch14_dinov2.lvd142m, checkpoint: ~/.cache/torch/hub/checkpoints/dinov2_vits14_pretrain.pth, pretrained: true, pooling: cls}, data: {image_size: 196, resize: pad}}]" "corpora=[{name: test_100, split: test, max_skus: 100, max_images_per_sku: null}, {name: test_250, split: test, max_skus: 250, max_images_per_sku: null}, {name: test_all, split: test, max_skus: null, max_images_per_sku: 20}, {name: test_full, split: test, max_skus: null, max_images_per_sku: null}]"
 
 # first evaluation (E8; ran with the earlier evaluate.yaml: 10/SKU calibration, grid 0.3-0.9)

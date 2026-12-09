@@ -142,6 +142,35 @@ class ClusteringTests(unittest.TestCase):
         again, _ = cluster_with_scorer(PairScorer(z, features="cosine", calibration=cal), cfg)
         self.assertTrue(np.array_equal(pred, again))  # deterministic
         self.assertAlmostEqual(clustering_metrics(product, pred)["bcubed_f1"], diag["best"]["bcubed_f1"], places=6)
+        self.assertEqual(cal["merge"]["rounds"], 1)  # default: one round, as before
+
+    def test_merge_rounds_are_chosen_on_validation_and_reproduced_frozen(self):
+        from src.inference.scoring import PairScorer, apply_merge, cluster_with_scorer, fit_calibration
+
+        rng = np.random.default_rng(1)
+        products, views, per_view = 5, 4, 6
+        product = np.repeat(np.arange(products), views * per_view)
+        view = np.repeat(np.arange(products * views), per_view)
+        z = np.eye(products, 48)[product] + 1.1 * np.eye(products * views, 48, k=products)[view] \
+            + 0.08 * rng.normal(size=(len(product), 48))
+        z /= np.linalg.norm(z, axis=1, keepdims=True)
+        cfg = {"k_neighbors": 30, "linkage_check": "average", "max_check_pairs": 16,
+               "threshold_grid": [0.97], "merge_pass": True, "merge_threshold_grid": [0.5, 0.7, 0.9]}
+        one, d1 = fit_calibration(PairScorer(z, features="cosine"), product, cfg)
+        many, dm = fit_calibration(PairScorer(z, features="cosine"), product, {**cfg, "merge_max_rounds": 4})
+        # the multi-round sweep contains every one-round candidate, so it is never worse on validation
+        self.assertGreaterEqual(dm["best"]["bcubed_f1"], d1["best"]["bcubed_f1"])
+        self.assertIn(many["merge"]["rounds"], (1, 2, 3, 4))
+        self.assertTrue(all(r["merge_rounds"] <= 4 for r in dm["merge_sweep"]))
+        pred, _ = cluster_with_scorer(PairScorer(z, features="cosine", calibration=many), cfg)
+        self.assertAlmostEqual(clustering_metrics(product, pred)["bcubed_f1"], dm["best"]["bcubed_f1"], places=6)
+        # at a fixed point extra rounds change nothing
+        scorer = PairScorer(z, features="cosine", calibration=many)
+        from src.inference.clustering import candidate_edges, knn
+        edges = candidate_edges(knn(scorer.z_inv, 30)[0])
+        probs = scorer.prob(edges[:, 0], edges[:, 1])
+        fixed = apply_merge(scorer, pred, edges, probs, {**many["merge"], "rounds": 10}, cfg)
+        self.assertTrue(np.array_equal(apply_merge(scorer, fixed, edges, probs, {**many["merge"], "rounds": 3}, cfg), fixed))
 
     def test_folders_are_numbered_by_size_and_overwrite_is_guarded(self):
         labels = np.array([3, 3, 1, 1, 1, 7, 9])

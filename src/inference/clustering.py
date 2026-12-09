@@ -12,7 +12,8 @@ graph method:
      (``MERGE_FEATURES``), scored by a second calibrated model, and merged with union-find
      (again with an average-linkage check, now over fragment pairs). It targets
      over-segmentation: fragments of one product that are linked by a few strong edges but
-     fail the image-level average-linkage check.
+     fail the image-level average-linkage check. With several rounds (``merge_max_rounds``) the
+     features are recomputed on the merged clusters and the pass repeats until nothing merges.
 """
 from __future__ import annotations
 

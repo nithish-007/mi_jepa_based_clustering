@@ -14,6 +14,10 @@ graph method:
      over-segmentation: fragments of one product that are linked by a few strong edges but
      fail the image-level average-linkage check. With several rounds (``merge_max_rounds``) the
      features are recomputed on the merged clusters and the pass repeats until nothing merges.
+  5. Optional purity split (``split_pass``, after the merge pass): every cluster with at least
+     ``split_min_size`` members is cut in two by 2-means, and the cut is kept when the calibrated
+     merge model, applied to the two halves, says they would *not* be merged (P < split threshold).
+     It targets false merges: two products joined into one cluster.
 """
 from __future__ import annotations
 
@@ -174,6 +178,46 @@ def merge_clusters(labels: np.ndarray, pairs: np.ndarray, merge_probs: np.ndarra
         forest.union(ra, rb)
     roots = np.array([forest.find(c) for c in range(n)])
     return np.unique(roots, return_inverse=True)[1][labels]
+
+
+def split_candidates(labels: np.ndarray, z: np.ndarray, min_size: int = 4, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Propose one 2-way split of every cluster with at least ``min_size`` members. Label-free.
+
+    Each eligible cluster is cut by seeded 2-means on its (unit-norm) embeddings. The larger half keeps
+    the cluster id and the smaller half gets a new id ``>= C``. Returns ``(refined, parents)``: the refined
+    labels with every proposed split applied and the ``(cluster, new id)`` pairs. Whether a split is
+    kept is decided elsewhere (by the calibrated merge model run in reverse).
+    """
+    import warnings
+
+    labels = np.asarray(labels)
+    refined = labels.copy()
+    n_clusters = int(labels.max()) + 1 if len(labels) else 0
+    sizes = np.bincount(labels, minlength=n_clusters)
+    members = np.split(np.argsort(labels, kind="stable"), np.cumsum(sizes)[:-1])
+    z = np.asarray(z, dtype=np.float32)
+    parents, next_id = [], n_clusters
+    for c in np.flatnonzero(sizes >= max(2, int(min_size))):
+        idx = members[c]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # duplicate points: fewer distinct points than clusters
+            assign = KMeans(2, n_init=3, random_state=seed).fit_predict(z[idx])
+        if assign.min() == assign.max():
+            continue
+        minority = 1 if (assign == 1).sum() <= (assign == 0).sum() else 0
+        refined[idx[assign == minority]] = next_id
+        parents.append((int(c), next_id))
+        next_id += 1
+    return refined, np.asarray(parents, dtype=np.int64).reshape(-1, 2)
+
+
+def apply_splits(labels: np.ndarray, refined: np.ndarray, parents: np.ndarray, keep: np.ndarray) -> np.ndarray:
+    """Labels ``0..K-1`` with the proposed splits ``parents[keep]`` applied and the others undone."""
+    out = np.asarray(labels).copy()
+    new_ids = parents[np.asarray(keep, dtype=bool), 1]
+    mask = np.isin(refined, new_ids)
+    out[mask] = refined[mask]
+    return np.unique(out, return_inverse=True)[1]
 
 
 def hdbscan_cluster(z: np.ndarray, cfg: dict) -> np.ndarray:

@@ -39,18 +39,22 @@ def _sha(path: Path | None) -> str:
 def embed_cached(model, frame: pd.DataFrame, root: Path, cache_dir: Path, tag: str, emb_cfg: dict, device,
                  manifest_sha: str) -> dict:
     """Embeddings of ``frame`` rows, cached on disk. The key covers model weights, images and preprocessing."""
-    key = json.dumps({
+    fields = {
         "model": model.name, "checkpoint": _sha(model.checkpoint), "manifest": manifest_sha, "tag": tag,
         "images": hashlib.sha256("\n".join(frame["image_path"]).encode()).hexdigest()[:16],
         "image_size": model.data_cfg["image_size"], "resize": model.data_cfg.get("resize", "pad"),
-    }, sort_keys=True)
+    }
+    tta = emb_cfg.get("tta")
+    if tta:  # only added when set, so caches written without test-time augmentation stay valid
+        fields["tta"] = tta
+    key = json.dumps(fields, sort_keys=True)
     path = cache_dir / f"{tag}_{hashlib.sha256(key.encode()).hexdigest()[:12]}.npz"
     if path.is_file():
         data = np.load(path, allow_pickle=False)
         return {k: data[k] for k in data.files if k not in ("image_path",)}
     start = time.perf_counter()
     emb = extract_embeddings(model, [root / p for p in frame["image_path"]], int(emb_cfg["batch_size"]),
-                             int(emb_cfg["num_workers"]), device)
+                             int(emb_cfg["num_workers"]), device, tta=tta)
     print(f"  embedded {tag}: {len(frame)} images in {time.perf_counter() - start:.0f}s", flush=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
     np.savez(path, image_path=frame["image_path"].to_numpy().astype(str), **emb)
@@ -77,6 +81,7 @@ def run_variant(variant: dict, model, val_emb: dict, val_labels: np.ndarray, cor
             "threshold": calibration["threshold"], "linkage_threshold": calibration.get("linkage_threshold"),
             "merge_threshold": (calibration.get("merge") or {}).get("threshold"),
             "merge_rounds": (calibration.get("merge") or {}).get("rounds"),
+            "split_threshold": (calibration.get("split") or {}).get("threshold"),
             "val_bcubed_f1": diag["best"]["bcubed_f1"], "val_pair_auc": diag["pair_auc"],
             **clustering_metrics(labels, pred), **open_world_metrics(labels, pred, extra["edges"]),
         })

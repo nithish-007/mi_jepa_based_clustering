@@ -1,0 +1,23 @@
+# Experiment 1 (E15): purity split after the final merge pipeline, against false merges.
+# Each cluster of >= split_min_size images is cut in two by 2-means; the cut is kept when the calibrated
+# merge model gives its two halves P(same) < split threshold. The threshold is chosen on validation,
+# and "no split" is a candidate, so the validation score cannot get worse than without the split.
+# Rows are appended to results/audit_final/audit.csv next to cosine+energy_cal100_merge_rounds.
+#   python scripts/audit_clustering.py configs/audit_split.yaml
+base: configs/audit_final.yaml
+
+models:
+  - {name: full_b4_nojepa, checkpoint: best}
+  - {name: full_b4_nojepa_s1, checkpoint: best}
+  - {name: full_b4_nojepa_s2, checkpoint: best}
+  - {name: full_b4_v2, checkpoint: best}
+  - {name: full_b4_v2_s1, checkpoint: best}
+  - {name: full_b4_v2_s2, checkpoint: best}
+  - {name: full_b4_nojepa_drop0.1, checkpoint: best}
+  - {name: full_b4_nojepa_drop0.1_s1, checkpoint: best}
+  - {name: full_b4_nojepa_drop0.1_s2, checkpoint: best}
+
+variants:
+  - {name: cosine+energy_cal100_merge_rounds_split, features: cosine+energy, val_max_images_per_sku: 100,
+     merge_pass: true, merge_max_rounds: 5, split_pass: true, split_min_size: 4,
+     split_threshold_grid: [0.05, 0.1, 0.2, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6, 0.7]}

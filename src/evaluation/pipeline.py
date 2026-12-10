@@ -27,7 +27,7 @@ from src.inference.pipeline import GRAPH_METHODS, calibrate, predict, supports
 
 def _embed_frame(model, frame: pd.DataFrame, root: Path, cfg: dict, device) -> dict:
     paths = [root / p for p in frame["image_path"]]
-    return extract_embeddings(model, paths, int(cfg["batch_size"]), int(cfg["num_workers"]), device)
+    return extract_embeddings(model, paths, int(cfg["batch_size"]), int(cfg["num_workers"]), device, tta=cfg.get("tta"))
 
 
 def _subset(embeddings: dict, rows: np.ndarray) -> dict:

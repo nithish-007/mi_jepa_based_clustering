@@ -48,7 +48,7 @@ def _calibration(config: dict, model, method: str, device) -> tuple[dict | None,
         val = select_records(load_manifest(source["manifest"]), "val", None, config.get("calibration_max_images_per_sku", 10))
         root = resolve_path(source["data_root"])
         emb = extract_embeddings(model, [root / p for p in val["image_path"]], int(config["embedding"]["batch_size"]),
-                                 int(config["embedding"]["num_workers"]), device)
+                                 int(config["embedding"]["num_workers"]), device, tta=config["embedding"].get("tta"))
         labels, _ = encode_labels(val["sku_id"])
         calibration, _ = calibrate(method, model, emb, labels, config["clustering"], int(config["seed"]))
         return calibration, "fitted now on the validation split"
@@ -65,7 +65,8 @@ def run_clustering(config: dict) -> dict:
     paths, labels, source = _inputs(config)
     calibration, calibration_source = _calibration(config, model, method, device)
     print(f"Embedding {len(paths)} images with {model.name} ({model.checkpoint})", flush=True)
-    embeddings = extract_embeddings(model, paths, int(config["embedding"]["batch_size"]), int(config["embedding"]["num_workers"]), device)
+    embeddings = extract_embeddings(model, paths, int(config["embedding"]["batch_size"]), int(config["embedding"]["num_workers"]), device,
+                                    tta=config["embedding"].get("tta"))
     pred, extra = predict(method, model, embeddings, config["clustering"], int(config["seed"]), calibration)
     meta = {
         "model": model.name,

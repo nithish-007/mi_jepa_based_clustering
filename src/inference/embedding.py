@@ -66,19 +66,55 @@ def load_model(entry: dict, checkpoint_root: str, device: torch.device) -> Loade
     return LoadedModel(name, net.to(device).eval(), config["data"], path, state.get("calibration"), config)
 
 
+TTA_CROPS = ("center", "tl", "tr", "bl", "br")
+
+
+def tta_views(images: torch.Tensor, tta: dict | None) -> list[torch.Tensor]:
+    """Deterministic test-time views: the full image, plus crops of ``scale`` x the side resized back.
+
+    ``tta = {scale: 0.85, crops: [center, tl, tr, bl, br]}``. The crops lie inside the training
+    augmentation range (RandomResizedCrop scale 0.6-1.0), so every view is in distribution.
+    """
+    views = [images]
+    if not tta:
+        return views
+    height, width = images.shape[-2:]
+    scale = float(tta.get("scale", 0.85))
+    ch, cw = int(round(height * scale)), int(round(width * scale))
+    offsets = {"center": ((height - ch) // 2, (width - cw) // 2), "tl": (0, 0), "tr": (0, width - cw),
+               "bl": (height - ch, 0), "br": (height - ch, width - cw)}
+    for name in tta.get("crops", TTA_CROPS):
+        top, left = offsets[name]
+        crop = images[..., top : top + ch, left : left + cw]
+        views.append(F.interpolate(crop, size=(height, width), mode="bicubic", align_corners=False))
+    return views
+
+
 @torch.inference_mode()
 def extract_embeddings(model: LoadedModel, paths: list[Path], batch_size: int, num_workers: int,
-                       device: torch.device) -> dict[str, np.ndarray]:
+                       device: torch.device, tta: dict | None = None) -> dict[str, np.ndarray]:
+    """Embeddings of ``paths``. With ``tta`` every output is averaged over the views of ``tta_views``
+    (``z_inv`` and ``z_dis`` are re-normalised after averaging); without it the result is unchanged."""
     dataset = ProductImageDataset(paths, None, eval_transform(model.data_cfg))
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, **loader_kwargs(num_workers))
     outputs: dict[str, list] = {"pooled": [], "z_inv": [], "z_dis": []}
     use_amp = device.type == "cuda"
     for batch in loader:
-        with torch.autocast(device.type, dtype=torch.float16, enabled=use_amp):
-            out = model.net(batch["image"].to(device, non_blocking=True))
-        for key in outputs:
-            if out.get(key) is not None:
-                outputs[key].append(out[key].float().cpu().numpy())
+        views = tta_views(batch["image"].to(device, non_blocking=True), tta)
+        total: dict[str, torch.Tensor] = {}
+        for view in views:
+            with torch.autocast(device.type, dtype=torch.float16, enabled=use_amp):
+                out = model.net(view)
+            for key in outputs:
+                if out.get(key) is not None:
+                    value = out[key].float()
+                    total[key] = value if key not in total else total[key] + value
+        for key, value in total.items():
+            if len(views) > 1:
+                value = value / len(views)
+                if key in ("z_inv", "z_dis"):
+                    value = F.normalize(value, dim=-1)
+            outputs[key].append(value.cpu().numpy())
     return {k: np.concatenate(v) for k, v in outputs.items() if v}
 
 

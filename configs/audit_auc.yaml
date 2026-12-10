@@ -1,0 +1,16 @@
+# Experiment 3 (E17): checkpoints selected (and early stopping driven) by validation pair AUC instead of
+# B-cubed F1. Same final pipeline variants as results/audit_final, so rows compare directly with
+# full_b4_nojepa{,_s1,_s2}.
+#   python scripts/audit_clustering.py configs/audit_auc.yaml
+base: configs/audit_final.yaml
+
+models:
+  - {name: full_b4_nojepa_auc, checkpoint: best}
+  - {name: full_b4_nojepa_auc_s1, checkpoint: best}
+  - {name: full_b4_nojepa_auc_s2, checkpoint: best}
+
+variants:
+  - {name: cosine+energy, features: cosine+energy, val_max_images_per_sku: 10}
+  - {name: cosine+energy_cal100_merge, features: cosine+energy, val_max_images_per_sku: 100, merge_pass: true}
+  - {name: cosine+energy_cal100_merge_rounds, features: cosine+energy, val_max_images_per_sku: 100, merge_pass: true,
+     merge_max_rounds: 5}

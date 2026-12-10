@@ -19,6 +19,11 @@ as a candidate, so the pass is switched off when it does not help on validation)
 With ``merge_max_rounds: R > 1`` the merge can be repeated: features are recomputed on the merged
 clusters and the same merge model is applied again, until nothing merges or R rounds are done.
 The number of rounds is chosen jointly with the merge threshold on validation (fewest rounds win ties).
+
+With ``split_pass: true`` (needs the merge pass) a purity split follows: each cluster with at least
+``split_min_size`` members is cut in two by 2-means, the merge model scores the two halves, and the
+cut is kept when that probability is below the split threshold. The threshold is chosen on
+validation from ``split_threshold_grid``, with "no split" as a candidate that wins ties.
 """
 from __future__ import annotations
 
@@ -32,7 +37,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 
 from src.evaluation.metrics import clustering_metrics, open_world_metrics
-from src.inference.clustering import MERGE_FEATURES, candidate_edges, cluster_pair_features, graph_cluster, knn, merge_clusters
+from src.inference.clustering import (MERGE_FEATURES, apply_splits, candidate_edges, cluster_pair_features, graph_cluster,
+                                      knn, merge_clusters, split_candidates)
 
 FEATURE_MODES = {"cosine": ["cosine"], "energy": ["neg_energy"], "cosine+energy": ["cosine", "neg_energy"]}
 
@@ -153,6 +159,13 @@ def fit_calibration(scorer: PairScorer, labels: np.ndarray, cfg: dict, seed: int
         if merge_cal["threshold"] is not None:
             best = {**best, **clustering_metrics(labels, merged)}
             best_pred = merged
+        if cfg.get("split_pass"):
+            split_cal, split_diag, split = _fit_split(scorer, labels, best_pred, edges, probs, merge_cal, cfg, seed)
+            scorer.calibration["split"] = split_cal
+            merge_diag.update(split_diag)
+            if split_cal["threshold"] is not None:
+                best = {**best, **clustering_metrics(labels, split)}
+                best_pred = split
     diagnostics = {
         "candidate_pairs": int(len(edges)),
         "candidate_positive_rate": float(same.mean()),
@@ -239,6 +252,51 @@ def _fit_merge(scorer: PairScorer, labels: np.ndarray, base_pred: np.ndarray, ed
     return merge_cal, diag, merged
 
 
+def _split_proposals(scorer: PairScorer, labels: np.ndarray, edges: np.ndarray, probs: np.ndarray, merge_cal: dict,
+                     cfg: dict, seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Proposed 2-way splits and, per split, the merge model's P(same) for its two halves. Label-free."""
+    refined, parents = split_candidates(labels, scorer.z_inv, int(cfg.get("split_min_size", 4)), seed)
+    if len(parents) == 0:
+        return refined, parents, np.zeros(0)
+    pairs, feats = cluster_pair_features(refined, edges, probs, scorer.z_inv, scorer.prob,
+                                         int(cfg.get("max_check_pairs", 32)), seed)
+    lookup = dict(zip(map(tuple, pairs.tolist()), _merge_probs(merge_cal, feats)))
+    # halves with no candidate edge between them cannot be judged: keep them together (P = 1)
+    return refined, parents, np.array([lookup.get((int(c), int(n)), 1.0) for c, n in parents])
+
+
+def apply_split(scorer: PairScorer, labels: np.ndarray, edges: np.ndarray, probs: np.ndarray, merge_cal: dict,
+                split_cal: dict, cfg: dict, seed: int = 0) -> np.ndarray:
+    """Apply a frozen split calibration (after the merge pass)."""
+    refined, parents, half_prob = _split_proposals(scorer, labels, edges, probs, merge_cal,
+                                                   {**cfg, "split_min_size": split_cal.get("min_size", 4)}, seed)
+    if len(parents) == 0:
+        return labels
+    return apply_splits(labels, refined, parents, half_prob < split_cal["threshold"])
+
+
+def _fit_split(scorer: PairScorer, labels: np.ndarray, pred: np.ndarray, edges: np.ndarray, probs: np.ndarray,
+               merge_cal: dict, cfg: dict, seed: int) -> tuple[dict, dict, np.ndarray]:
+    """Split threshold on the labelled validation clustering; "no split" is a candidate and wins ties."""
+    min_size = int(cfg.get("split_min_size", 4))
+    off = {"threshold": None, "min_size": min_size}
+    sweep = [{"split_threshold": None, "splits": 0, **clustering_metrics(labels, pred)}]
+    if merge_cal.get("weights") is None:  # the split reuses the merge model
+        return off, {"split_sweep": sweep, "split_candidates": 0}, pred
+    refined, parents, half_prob = _split_proposals(scorer, pred, edges, probs, merge_cal, cfg, seed)
+    diag = {"split_sweep": sweep, "split_candidates": int(len(parents))}
+    if len(parents) == 0:
+        return off, diag, pred
+    preds = {}
+    for t in [float(t) for t in cfg.get("split_threshold_grid", [0.05, 0.1, 0.2, 0.3, 0.4, 0.5])]:
+        keep = half_prob < t
+        preds[t] = apply_splits(pred, refined, parents, keep)
+        sweep.append({"split_threshold": t, "splits": int(keep.sum()), **clustering_metrics(labels, preds[t])})
+    best = max(sweep, key=lambda row: row["bcubed_f1"])  # first maximum: "no split" wins ties
+    split_cal = {**off, "threshold": best["split_threshold"]}
+    return split_cal, diag, pred if best["split_threshold"] is None else preds[best["split_threshold"]]
+
+
 def _candidate_recall(labels: np.ndarray, edges: np.ndarray) -> float:
     """Fraction of all same-product pairs that kNN proposes at all (the ceiling for pair recall)."""
     sizes = np.bincount(np.unique(labels, return_inverse=True)[1]).astype(np.float64)
@@ -260,4 +318,7 @@ def cluster_with_scorer(scorer: PairScorer, cfg: dict, seed: int = 0) -> tuple[n
     merge = cal.get("merge") or {}
     if merge.get("threshold") is not None:
         labels = apply_merge(scorer, labels, edges, probs, merge, cfg, seed)
+    split = cal.get("split") or {}
+    if split.get("threshold") is not None and merge.get("weights") is not None:
+        labels = apply_split(scorer, labels, edges, probs, merge, split, cfg, seed)
     return labels, {"edges": edges, "edge_probs": probs, "neighbors": neighbors}

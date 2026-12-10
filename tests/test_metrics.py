@@ -172,6 +172,58 @@ class ClusteringTests(unittest.TestCase):
         fixed = apply_merge(scorer, pred, edges, probs, {**many["merge"], "rounds": 10}, cfg)
         self.assertTrue(np.array_equal(apply_merge(scorer, fixed, edges, probs, {**many["merge"], "rounds": 3}, cfg), fixed))
 
+    def test_split_candidates_cut_a_mixed_cluster_and_splits_can_be_undone(self):
+        from src.inference.clustering import apply_splits, split_candidates
+
+        rng = np.random.default_rng(2)
+        z = np.concatenate([np.eye(8)[0] + 0.05 * rng.normal(size=(10, 8)), np.eye(8)[1] + 0.05 * rng.normal(size=(6, 8)),
+                            np.eye(8)[2] + 0.05 * rng.normal(size=(3, 8))])
+        z /= np.linalg.norm(z, axis=1, keepdims=True)
+        labels = np.array([0] * 16 + [1] * 3)  # cluster 0 mixes two products; cluster 1 is too small to split
+        refined, parents = split_candidates(labels, z, min_size=4)
+        self.assertEqual(parents.tolist(), [[0, 2]])
+        self.assertTrue((refined[:10] == 0).all() and (refined[10:16] == 2).all())  # larger half keeps the id
+        self.assertTrue(np.array_equal(apply_splits(labels, refined, parents, [False]), labels))
+        self.assertEqual(len(np.unique(apply_splits(labels, refined, parents, [True]))), 3)
+
+    def test_split_pass_is_calibrated_on_validation_and_reproduced_frozen(self):
+        from src.inference.scoring import PairScorer, cluster_with_scorer, fit_calibration
+
+        rng = np.random.default_rng(0)
+        products, views, per_view = 6, 2, 8
+        product = np.repeat(np.arange(products), views * per_view)
+        view = np.repeat(np.arange(products * views), per_view)
+        z = np.eye(products, 32)[product] + 0.9 * np.eye(products * views, 32, k=products)[view] \
+            + 0.08 * rng.normal(size=(len(product), 32))
+        z /= np.linalg.norm(z, axis=1, keepdims=True)
+        cfg = {"k_neighbors": 20, "linkage_check": "average", "max_check_pairs": 16, "threshold_grid": [0.97],
+               "merge_pass": True, "merge_threshold_grid": [0.3, 0.5, 0.7], "split_pass": True,
+               "split_threshold_grid": [0.05, 0.2, 0.5]}
+        merged, dm = fit_calibration(PairScorer(z, features="cosine"), product, {**cfg, "split_pass": False})
+        cal, diag = fit_calibration(PairScorer(z, features="cosine"), product, cfg)
+        self.assertIn("split", cal)
+        self.assertIsNone(diag["split_sweep"][0]["split_threshold"])
+        self.assertGreaterEqual(diag["best"]["bcubed_f1"], dm["best"]["bcubed_f1"])  # "no split" is a candidate
+        pred, _ = cluster_with_scorer(PairScorer(z, features="cosine", calibration=cal), cfg)
+        again, _ = cluster_with_scorer(PairScorer(z, features="cosine", calibration=cal), cfg)
+        self.assertTrue(np.array_equal(pred, again))
+        self.assertAlmostEqual(clustering_metrics(product, pred)["bcubed_f1"], diag["best"]["bcubed_f1"], places=6)
+
+    def test_tta_views_are_deterministic_crops_of_the_same_size(self):
+        import torch
+
+        from src.inference.embedding import tta_views
+
+        images = torch.arange(2 * 3 * 14 * 14, dtype=torch.float32).reshape(2, 3, 14, 14)
+        self.assertEqual(len(tta_views(images, None)), 1)
+        self.assertIs(tta_views(images, None)[0], images)  # no augmentation: the batch is untouched
+        views = tta_views(images, {"scale": 0.5, "crops": ["center", "tl", "tr", "bl", "br"]})
+        self.assertEqual(len(views), 6)
+        self.assertTrue(all(v.shape == images.shape for v in views))
+        again = tta_views(images, {"scale": 0.5, "crops": ["center", "tl", "tr", "bl", "br"]})
+        self.assertTrue(all(torch.equal(a, b) for a, b in zip(views, again)))
+        self.assertFalse(torch.equal(views[2], views[5]))  # top-left and bottom-right crops differ
+
     def test_folders_are_numbered_by_size_and_overwrite_is_guarded(self):
         labels = np.array([3, 3, 1, 1, 1, 7, 9])
         self.assertEqual(list(folder_names(labels, "unassigned")), ["2", "2", "1", "1", "1", "unassigned", "unassigned"])

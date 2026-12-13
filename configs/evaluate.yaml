@@ -64,6 +64,7 @@ clustering:
 embedding:
   batch_size: 128
   num_workers: 4
+  tta: {scale: 0.85, crops: [center, tl, tr, bl, br]}   # full view + 5 crops averaged (EXPERIMENTS.md, E16); 6x embedding time
 save_embeddings: true              # test_embeddings.npz, used by the analysis notebook
 
 mlflow:

@@ -66,7 +66,39 @@ def _scorer(variant: dict, emb: dict, head) -> PairScorer:
                       features=variant["features"])
 
 
-def run_variant(variant: dict, model, val_emb: dict, val_labels: np.ndarray, corpora: dict, seed: int) -> list[dict]:
+def cross_validate(variant: dict, model, cal_frame: pd.DataFrame, full_frame: pd.DataFrame, position: pd.Series,
+                   val_all: dict, folds: int, seed: int) -> dict:
+    """Product-level k-fold cross-validation inside the validation split.
+
+    Validation products are dealt into ``folds`` seeded folds. For each fold the variant is calibrated on
+    the other folds' products (at the variant's own image cap, ``cal_frame``) and applied frozen to the
+    held-out products with *all* their images (``full_frame``). Every variant is therefore scored on the
+    same held-out corpora, so calibrations fitted at different densities compare fairly and no score is
+    in-sample. Test data is not involved.
+    """
+    head = getattr(model.net, "discrimination_head", None)
+    skus = np.sort(full_frame["sku_id"].unique())
+    order = np.random.default_rng(seed).permutation(len(skus))
+    fold_of = pd.Series(np.arange(len(skus)) % folds, index=skus[order])
+    scores = []
+    for fold in range(folds):
+        train = cal_frame[cal_frame["sku_id"].map(fold_of).to_numpy() != fold]
+        held = full_frame[full_frame["sku_id"].map(fold_of).to_numpy() == fold]
+        train_emb = {k: v[position.loc[train["image_path"]].to_numpy()] for k, v in val_all.items()}
+        held_emb = {k: v[position.loc[held["image_path"]].to_numpy()] for k, v in val_all.items()}
+        calibration, _ = fit_calibration(_scorer(variant, train_emb, head), encode_labels(train["sku_id"])[0], variant, seed)
+        scorer = _scorer(variant, held_emb, head)
+        scorer.calibration = calibration
+        pred, _ = cluster_with_scorer(scorer, variant, seed)
+        scores.append(clustering_metrics(encode_labels(held["sku_id"])[0], pred))
+    out = {f"val_cv_{m}": float(np.mean([s[m] for s in scores])) for m in ("bcubed_f1", "bcubed_precision", "bcubed_recall")}
+    print(f"  {variant['name']:<28} val {folds}-fold CV F1={out['val_cv_bcubed_f1']:.4f} "
+          f"(folds {', '.join(f'{s['bcubed_f1']:.4f}' for s in scores)})", flush=True)
+    return {**out, "val_cv_folds": folds}
+
+
+def run_variant(variant: dict, model, val_emb: dict, val_labels: np.ndarray, corpora: dict, seed: int,
+                extra_fields: dict | None = None) -> list[dict]:
     head = getattr(model.net, "discrimination_head", None)
     calibration, diag = fit_calibration(_scorer(variant, val_emb, head), val_labels, variant, seed)
     rows = []
@@ -82,7 +114,7 @@ def run_variant(variant: dict, model, val_emb: dict, val_labels: np.ndarray, cor
             "merge_threshold": (calibration.get("merge") or {}).get("threshold"),
             "merge_rounds": (calibration.get("merge") or {}).get("rounds"),
             "split_threshold": (calibration.get("split") or {}).get("threshold"),
-            "val_bcubed_f1": diag["best"]["bcubed_f1"], "val_pair_auc": diag["pair_auc"],
+            "val_bcubed_f1": diag["best"]["bcubed_f1"], "val_pair_auc": diag["pair_auc"], **(extra_fields or {}),
             **clustering_metrics(labels, pred), **open_world_metrics(labels, pred, extra["edges"]),
         })
         r = rows[-1]
@@ -111,7 +143,10 @@ def audit(config: dict) -> pd.DataFrame:
         cache_dir = out_dir / "embeddings" / model.name
         cal = config["calibration"]
         val_frames = {}
-        for cap in sorted({v.get("val_max_images_per_sku") for v in config["variants"]}, key=lambda c: (c is None, c)):
+        caps = {v.get("val_max_images_per_sku") for v in config["variants"]}
+        if any(v.get("val_cv_folds") for v in config["variants"]):
+            caps.add(None)  # cross-validation scores held-out products with all their images
+        for cap in sorted(caps, key=lambda c: (c is None, c)):
             frame = select_records(manifest, cal["split"], cal.get("max_skus"), cap)
             val_frames[cap] = frame
         largest_val = val_frames[None] if None in val_frames else max(val_frames.values(), key=len)
@@ -139,6 +174,9 @@ def audit(config: dict) -> pd.DataFrame:
             frame = val_frames[variant.get("val_max_images_per_sku")]
             idx = position.loc[frame["image_path"]].to_numpy()
             val_emb = {k: v[idx] for k, v in val_all.items()}
-            rows.extend(run_variant(variant, model, val_emb, encode_labels(frame["sku_id"])[0], corpora, seed))
+            cv = {}
+            if variant.get("val_cv_folds"):
+                cv = cross_validate(variant, model, frame, val_frames[None], position, val_all, int(variant["val_cv_folds"]), seed)
+            rows.extend(run_variant(variant, model, val_emb, encode_labels(frame["sku_id"])[0], corpora, seed, cv))
             pd.DataFrame(rows).to_csv(out_dir / "audit.csv", index=False)
     return pd.DataFrame(rows)

@@ -16,7 +16,7 @@ The results come from `mlflow.db`, `results/**/audit.csv`, `results/evaluation_*
 
 **Task.** Group product images into one cluster per product (SKU) without knowing how many products there are. The test products never appear in training (open-world). The dataset is RP2K, split by SKU: 1,671 training, 358 validation and 358 test products.
 
-**Main result.** Every number below is calibrated on the validation split only and applied unchanged to test. The trained-model rows are the mean over 3 training seeds, with [min–max] across seeds (§7.12, §7.15).
+**Main result.** Every number below is calibrated on the validation split only and applied unchanged to test. The trained-model rows are the mean over 3 training seeds, with [min–max] across seeds (§7.12, §7.15, §7.17). The final-evaluation run with TTA is pending E19 (§10).
 
 | Pipeline | test_100 B³-F1 | test_250 | test_all (≤20 img/SKU) | **test_full (43,112 images)** |
 |---|---|---|---|---|
@@ -26,6 +26,7 @@ The results come from `mlflow.db`, `results/**/audit.csv`, `results/evaluation_*
 | 4 blocks + SupCon + EBM, no I-JEPA, + 100/SKU calibration + merge pass (1 round, §7.12) | 0.945 | 0.913 | 0.872 | 0.881 [0.868–0.903] |
 | **Same, with up to 5 merge rounds chosen on validation (final, §7.15)** | **0.952** | **0.920** | **0.874** | **0.887 [0.874–0.911]** |
 | Final pipeline with I-JEPA | 0.953 | 0.919 | 0.881 | 0.890 [0.882–0.900] |
+| **+ test-time multi-crop averaging (TTA, adopted in §7.17; current final pipeline)** | **0.949** | **0.921** | **0.885** | **0.895 [0.880–0.912]** |
 
 **Conclusions.** Full evidence is in §7 and §8.
 1. **Fine-tuning helps a lot.** On the full test set (43,112 images, 358 unseen products), B³-F1 rises from 0.620 (frozen DINOv2, same calibration) to 0.887 with the final pipeline (3-seed mean).
@@ -42,7 +43,7 @@ The results come from `mlflow.db`, `results/**/audit.csv`, `results/evaluation_*
    - Its backbone gradient is 10–55× smaller than SupCon's and EBM's and unrelated to them in direction (cosine about 0).
    - **The final design drops I-JEPA.**
 4. **The energy (EBM) pair score does most of the pair-scoring work.** Energy alone matches cosine+energy, and cosine alone is clearly worse.
-5. **Feature preservation against frozen DINOv2 doesn't help.** At λ=1 it keeps the features close to DINOv2 (cosine 0.94 instead of 0.72) but lowers validation B³ (0.811 vs 0.826 in the 2-block pilots).
+5. **Strong feature preservation against frozen DINOv2 hurts; a light one is neutral to slightly positive.** At λ=1 it lowers validation B³ (0.811 vs 0.826 in the 2-block pilots). On the 4-block design (§7.19), λ=0.3 is slightly worse. λ=0.1 is +0.004 on validation but ahead on test_full in only 1 of 3 seeds, so it is not adopted.
 6. **There is no harmful gradient conflict, so PCGrad isn't justified.**
    - The SupCon and EBM gradients point in opposite directions only at initialisation (cosine −0.05).
    - From the first epoch onward they point the same way (+0.29 to +0.48, 0% of measurements negative).
@@ -53,6 +54,9 @@ The results come from `mlflow.db`, `results/**/audit.csv`, `results/evaluation_*
      - The late decline in pair AUC is still present.
      - Under the final pipeline: validation 0.871 vs 0.874, test_full 0.880 vs 0.881, ahead in only 1 of 3 seeds.
    - **The final design has no energy-head dropout.**
+   - Selecting checkpoints by pair AUC instead of B³ is worse: validation −0.002 and test_full −0.005, behind in 3 of 3 seeds (§7.18).
+8. **Test-time multi-crop averaging helps cheaply** (§7.17). No retraining is needed, at 6× the embedding time. Validation +0.006 and test_full +0.007 (3-seed means), mostly through precision: the false-merge rate falls from 0.31 to 0.27. **Adopted.**
+9. **A purity split helps on validation, but its calibration doesn't cover large products** (§7.16). It passed its validation rule (+0.009 to +0.019), but on test it halves one 1,000-image product (test_100 −0.011, test_full +0.007). The cause is the 100-images-per-product cap on validation. It is held back pending a calibration on all validation images (E19).
 
 ---
 
@@ -183,6 +187,8 @@ The reference is the **original DINOv2**. It is separate from the I-JEPA EMA tar
    - At test time, cluster pairs are merged with union-find in descending probability. Here too, an average-linkage check over fragment pairs stops one strong pair from chaining two products.
    - **Merge rounds** (`merge_max_rounds`, new in E14; final pipeline: up to 5). After a round, the features are recomputed on the merged clusters and the same merge model is applied again, until nothing merges or the limit is reached. Merging grows clusters, so a fragment whose edges to its product's main cluster were too few or too weak can pass in a later round. The number of rounds is chosen on validation jointly with the merge threshold; fewer rounds win ties, and one round is always a candidate.
    - Code: `cluster_pair_features` and `merge_clusters` in `src/inference/clustering.py`; `_fit_merge` and `apply_merge` in `src/inference/scoring.py`.
+   - **Purity split** (`split_pass`, method `graph_merge_split`, E15; not in the final pipeline). Each cluster of at least 4 images is cut by 2-means, and the cut is kept when the merge model gives the two halves P(same) below a split threshold chosen on validation ("no split" wins ties).
+   - **Test-time multi-crop averaging** (`embedding.tta`, E16; in the final pipeline). The full view plus 5 crops of 85% of the side are embedded, and `z_inv` / `z_dis` are averaged and re-normalised, for validation and test alike.
 6. **Baselines.**
    - HDBSCAN.
    - k-means with the true K (`kmeans_oracle`). This is diagnostic only: it uses the number of test products, and every row records `uses_true_k`.
@@ -252,7 +258,9 @@ The changes are grouped by area. The existing folder layout, MLflow logging, ear
 - Energy-only graph method.
 - `test_full` corpus.
 - Cluster-level merge pass, plus the `graph_merge` method in `evaluate.py`; repeated merge rounds (`merge_max_rounds`) chosen on validation.
-- `configs/evaluate.yaml` defaults to the final pipeline: calibration on 100 validation images per SKU, a threshold grid starting at 0.05, and `graph_merge` with up to 5 merge rounds.
+- `configs/evaluate.yaml` defaults to the final pipeline: calibration on 100 validation images per SKU, a threshold grid starting at 0.05, `graph_merge` with up to 5 merge rounds, and TTA embeddings.
+- Purity split (`split_pass`, `graph_merge_split`) and test-time multi-crop embedding averaging (`embedding.tta`; audit embedding caches include it in their key only when set).
+- Audit option `val_cv_folds`: product-level k-fold cross-validation inside validation, so calibrations fitted at different image caps can be compared on identical held-out validation corpora.
 
 **Scripts**
 - `scripts/diagnose_gradients.py`.
@@ -261,7 +269,7 @@ The changes are grouped by area. The existing folder layout, MLflow logging, ear
 - `scripts/summarize_seeds.py`: mean/min/max over seeds per design, variant and corpus, plus per-seed differences between designs.
 
 ### Tests
-**40 tests pass.** They cover:
+**43 tests pass.** They cover:
 - the reference: outside the module tree, exact suffix, unchanged while training, prefix-mismatch detection, cache fingerprint and resume;
 - gradient routing per loss, I-JEPA stop-gradient, diagnostics leaving gradients unchanged, per-loss gradients summing to the total;
 - PCGrad;
@@ -269,6 +277,7 @@ The changes are grouped by area. The existing folder layout, MLflow logging, ear
 - open-world metrics, graph clustering never seeing labels or K, the calibration-split guard;
 - the merge pass: it rejoins fragments, an average-linkage veto blocks chaining, it switches itself off when the first pass is already right, and it is deterministic and label-free at test time;
 - merge rounds: the multi-round sweep is never worse on validation than one round, the frozen calibration reproduces the validation result, and extra rounds change nothing at a fixed point;
+- purity split: proposals cut a mixed cluster (larger half keeps the id) and can be undone; the split threshold is calibrated on validation ("no split" is a candidate) and reproduced frozen; TTA views are deterministic and leave the batch untouched when off;
 - config inheritance;
 - end-to-end training and resume (top-3 checkpoints, RNG state restored, epoch count).
 
@@ -302,6 +311,10 @@ The changes are grouped by area. The existing folder layout, MLflow logging, ear
 | E12 | Final evaluation of the chosen pipeline | `results/final/` | 7.13 |
 | E13 | Energy-head dropout 0.1 at full length (3 seeds) | MLflow `full_b4_nojepa_drop0.1{,_s1,_s2}`; rows in `results/audit_final/audit.csv` (`configs/audit_dropout.yaml`); `results/dropout/` | 7.14 |
 | E14 | Fragment reachability diagnostics; repeated merge rounds (9 models) and final evaluation with rounds | `configs/audit_rounds.yaml` → `results/audit_final/audit.csv`; `results/final_rounds/`; `results/rounds/` | 7.15 |
+| E15 | Purity split after the merge pipeline (9 models) + diagnosis | `configs/audit_split.yaml` → `results/audit_final/audit.csv` | 7.16 |
+| E16 | Test-time multi-crop embedding averaging (3 seeds) | `configs/audit_tta.yaml` → `results/audit_tta/` | 7.17 |
+| E17 | Checkpoint selection by validation pair AUC (3 seeds) | MLflow `full_b4_nojepa_auc{,_s1,_s2}`; `configs/audit_auc.yaml` | 7.18 |
+| E18 | Preservation λ ∈ {0.1, 0.3}, 4 blocks (3 seeds each) | MLflow `full_b4_nojepa_pres0.{1,3}{,_s1,_s2}`; `configs/audit_preservation.yaml` | 7.19 |
 
 Mapping to the ablation list:
 
@@ -315,6 +328,7 @@ Mapping to the ablation list:
 | 6 | Same, with preservation | `pilot_s2_protected_b2` |
 | 7 | Same as 6, plus I-JEPA | `pilot_s3_protected_jepa_b2` |
 | 8 | PCGrad | not run: not justified by E2 |
+| 8b | Preservation λ ∈ {0.1, 0.3} on the 4-block design | `full_b4_nojepa_pres0.1`, `full_b4_nojepa_pres0.3` (§7.19) |
 
 On ablation 3: with a frozen encoder the two heads share no trainable parameters, so the EBM head trained alongside SupCon is identical to one trained alone. The separate `train_stage1_ebm_only.yaml` run therefore isn't needed.
 
@@ -890,6 +904,106 @@ Calibration chose a first-pass threshold of 0.15, a merge threshold of 0.8 and 3
 
 As in §7.13, this single model is the best of three seeds on validation and also on test, so its numbers are optimistic. **The figure to quote is the 3-seed mean: 0.887 [0.874–0.911] on test_full.**
 
+### 7.16 E15 — Purity split after the merge pipeline
+**Question.** Merge rounds raised the false-merge rate to 0.31 on test_full (§7.15). Can mixed clusters be cut apart again?
+
+**Method** (`split_pass`, evaluate method `graph_merge_split`):
+- After the merge pass, every cluster with at least 4 images is cut in two by seeded 2-means on `z_inv`. The larger half keeps the cluster id.
+- The already-calibrated merge model scores the two halves as if they were a merge candidate. The cut is kept when P(same) is below the split threshold.
+- The threshold is chosen on validation from {0.05, …, 0.7}. "No split" is a candidate that wins ties, so validation B³ can't get worse.
+- Code: `split_candidates` and `apply_splits` in `clustering.py`; `_fit_split` and `apply_split` in `scoring.py`.
+
+**Decision rule**, fixed before the audit: adopt if validation picks the split and gains in all 3 seeds of the final design.
+
+**Audit:** `configs/audit_split.yaml`, 9 models, rows in `results/audit_final/audit.csv`.
+
+| Model | val B³ without → with split | Split threshold |
+|---|---|---|
+| `full_b4_nojepa` / `_s1` / `_s2` | 0.8747 → 0.8934 / 0.8826 → 0.8940 / 0.8774 → 0.8863 | 0.5 / 0.4 / 0.5 |
+| `full_b4_v2` / `_s1` / `_s2` | 0.8853 → 0.8930 / 0.8773 → 0.8871 / 0.8834 → 0.8834 | 0.45 / 0.4 / none |
+| `full_b4_nojepa_drop0.1` / `_s1` / `_s2` | 0.8826 → 0.8860 / 0.8830 → 0.8974 / 0.8638 → 0.8746 | 0.4 / 0.5 / 0.5 |
+
+- **The rule passes:** +0.019, +0.011 and +0.009 on validation for the final design. Validation picks the split in 8 of 9 models.
+- **Test is mixed** (final design, mean [min–max]):
+
+  | | test_100 | test_250 | test_all | test_full |
+  |---|---|---|---|---|
+  | without split | 0.952 | 0.920 | 0.874 | 0.887 [0.874–0.911] |
+  | with split | **0.941** | 0.923 | 0.878 | 0.894 [0.887–0.907] |
+
+  - Per seed on test_full the change is +0.015, −0.004 and +0.010; on test_100 it is −0.017, −0.015 and 0.
+  - Over all 9 models, 19 of 36 model × corpus cases improve, ranging from −0.017 to +0.015.
+  - On test_full the split raises precision from 0.907 to 0.934 and purity from 0.936 to 0.956, at a recall cost of −0.010.
+
+**Diagnosis** (scratch analysis, `full_b4_nojepa` and `_s1`):
+- On validation, the kept splits are almost always right: 10 of 11 and 5 of 5. Typically they separate two products of about 100 images each that the merge pass had joined.
+- On test_100 the split keeps exactly one cut per seed, and it is wrong. It halves a single product of about 1,000 images (655 + 369 and 681 + 335). The same product is wrongly halved in test_full for `_s1`.
+- **Cause: calibration range.** Validation is capped at 100 images per product, so the largest validation clusters hold a few hundred images. The calibration never saw a pure cluster of 500–2,000 images, and the merge model's features for the two halves of such a cluster are out of range. The full validation split does contain such products: 21 with ≥ 500 images, the largest with 1,642.
+
+**Decision: not adopted yet.** The pre-declared rule passed, but the diagnosis shows the split is calibrated on cluster sizes that don't cover the sizes it is applied to. Rather than patch it with a rule motivated by test, the fix is tested on validation only: calibrate on all validation images, decided by cross-validation within validation (E19, §10).
+
+### 7.17 E16 — Test-time multi-crop embedding averaging (TTA)
+**Method** (`embedding.tta`):
+- Each image is embedded 6 times: the full view, plus crops of 85% of the side (centre and four corners) resized back. These lie inside the training crop range (0.6–1.0).
+- `z_inv` and `z_dis` are averaged and re-normalised. Validation and test use the same embedding, so the calibration sees what it is applied to.
+- Embedding takes about 6× as long (about 70 images/s on the 4 GB GPU). Averaged and plain embeddings agree closely: mean cosine 0.988 for `z_inv` and 0.992 for `z_dis`.
+
+**Decision rule:** adopt if validation gains in all 3 seeds of the final design.
+
+**Audit:** `configs/audit_tta.yaml`, `results/audit_tta/`, 3 seeds of the final design.
+
+| | Seed 0 | Seed 1 | Seed 2 | Mean |
+|---|---|---|---|---|
+| val B³, final pipeline: plain → TTA | 0.8747 → 0.8830 | 0.8826 → 0.8908 | 0.8774 → 0.8783 | 0.8782 → 0.8840 |
+| test_full, final pipeline: plain → TTA | 0.8744 → 0.8916 | 0.9105 → 0.9124 | 0.8771 → 0.8796 | 0.887 → **0.895** |
+| val B³, original graph (10/SKU) | 0.8527 → 0.8591 | 0.8535 → 0.8629 | 0.8438 → 0.8491 | 0.8500 → 0.8570 |
+
+Test B³ means, plain → TTA:
+
+| Pipeline | test_100 | test_250 | test_all | test_full |
+|---|---|---|---|---|
+| original graph | 0.909 → 0.910 | 0.876 → 0.884 | 0.858 → 0.868 | 0.849 → 0.860 |
+| final pipeline | 0.952 → 0.949 | 0.920 → 0.921 | 0.874 → 0.885 | 0.887 → 0.895 [0.880–0.912] |
+
+- **The rule passes** (+0.008, +0.008, +0.001), so **TTA is adopted**. The gain on seed 2 is small.
+- Under the final pipeline, TTA raises precision on test_full from 0.907 to 0.922 at equal recall (0.868). The false-merge rate falls from 0.31 to 0.27: averaged embeddings separate look-alike products better.
+- The gain is largest where clusters are small or mixed (test_all +0.011, test_full +0.007). test_100 dips by −0.003.
+
+### 7.18 E17 — Checkpoint selection by validation pair AUC
+**Question.** Pair AUC peaks early (epochs 2–4) and then declines, while B³ keeps rising (§7.7). Is a checkpoint chosen by pair AUC better for the final pipeline?
+
+**Setup:** the final design with `checkpoint.monitor=val/pair_auc`, which drives both the top-3 checkpoints and early stopping. 3 seeds, `full_b4_nojepa_auc{,_s1,_s2}`, audit `configs/audit_auc.yaml`. Decision rule: higher mean validation B³ under the final pipeline **and** ahead on test_full in at least 2 of 3 seeds.
+
+| | Seed 0 | Seed 1 | Seed 2 | Mean |
+|---|---|---|---|---|
+| chosen epoch (pair AUC) | 1 (0.8574) | 3 (0.8603) | 4 (0.8586) | |
+| val B³, final pipeline: AUC-selected / B³-selected | 0.8772 / 0.8747 | 0.8834 / 0.8826 | 0.8685 / 0.8774 | 0.8764 / 0.8782 |
+| test_full, final pipeline | 0.8721 / 0.8744 | 0.9009 / 0.9105 | 0.8726 / 0.8771 | 0.882 / 0.887 |
+
+- **Not adopted.** Validation is lower and test_full is behind in 3 of 3 seeds.
+- The AUC-selected checkpoints are earlier and produce more false merges on test_full: 0.36 vs 0.31.
+- A higher pair AUC does not mean better clustering. B³ remains the right selection metric.
+
+### 7.19 E18 — Preservation at weaker weights (ablation 8b)
+**Setup:** the final design with `loss.preservation.weight` λ ∈ {0.1, 0.3} (cosine, CLS level, online frozen-DINOv2 suffix), 3 seeds each. λ = 0 is `full_b4_nojepa{,_s1,_s2}`. Audit: `configs/audit_preservation.yaml`. Peak VRAM rises from 1,554 to 1,594 MB.
+
+| | λ = 0 | λ = 0.1 | λ = 0.3 |
+|---|---|---|---|
+| best val B³ during training (mean of 3) | 0.8517 | **0.8552** | 0.8487 |
+| feature drift: val cosine to frozen DINOv2, last epoch | 0.39–0.42 | 0.71–0.77 | 0.86–0.87 |
+| val B³, final pipeline (seeds 0 / 1 / 2) | 0.8747 / 0.8826 / 0.8774 | 0.8857 / 0.8888 / 0.8729 | 0.8784 / 0.8808 / 0.8663 |
+| val B³, final pipeline (mean) | 0.8782 | **0.8825** | 0.8752 |
+| test_full, final pipeline (seeds 0 / 1 / 2) | 0.8744 / 0.9105 / 0.8771 | 0.8901 / 0.9050 / 0.8744 | 0.8794 / 0.9011 / 0.8707 |
+| test means: test_100 / 250 / all / full | 0.952 / 0.920 / 0.874 / 0.887 | 0.961 / 0.921 / 0.873 / 0.890 | 0.951 / 0.921 / 0.872 / 0.884 |
+
+- **λ = 0.3: not adopted.** It is lower on validation and ahead on test_full in only 1 of 3 seeds.
+- **λ = 0.1: not adopted, but the best training-side variant so far.**
+  - It is the first training change that wins on validation: +0.004 under the final pipeline, +0.0035 in best training B³, and ahead in 2 of 3 seeds.
+  - Its test means are higher on test_100 and test_full.
+  - But on test_full it is ahead in only 1 of 3 seeds (+0.016, −0.006, −0.003), and the rule needs 2.
+  - Under the original clustering it is ahead in 2 of 3 seeds. The effect is about the size of the seed spread.
+- This revises the λ = 1 result from the 2-block pilots (§7.4). Strong preservation hurts, but a light anchor (λ = 0.1, drift cosine about 0.74 instead of 0.40) is neutral to slightly positive. Establishing it would take more seeds.
+
 ---
 
 ## 8. Answers to the research questions
@@ -900,11 +1014,12 @@ As in §7.13, this single model is the best of three seeds on validation and als
 | Does adaptation depth matter? | Yes. 0 → 2 → 4 trainable blocks: validation B³ 0.735 → 0.826 → 0.846 at equal budget | §7.4 |
 | Does SupCon + EBM beat either alone? | The EBM score is the key part. Energy-only ≈ cosine+energy; cosine-only is 0.03–0.04 lower. SupCon still helps the backbone and the candidate graph | §7.5, §7.8 |
 | Does I-JEPA help? | **Not enough to justify it.** Over 3 seeds: +0.003 to +0.005 validation; +0.01 on test with the original clustering, +0.001 on test_full with the final pipeline; the sign varies by seed. Its gradient is about 10–55× smaller than the others'. Costs 2× VRAM and 1.4× time. Dropped from the final design | §7.3, §7.10, §7.12 |
-| Does preservation against frozen DINOv2 help? | **No, at λ=1**: drift 0.72 → 0.94 but validation B³ −0.015. Weaker λ (0.1–0.3) not yet tested | §7.4 |
+| Does preservation against frozen DINOv2 help? | **Not established.** λ=1 hurts (validation B³ −0.015, 2 blocks), and λ=0.3 is slightly worse. λ=0.1 is +0.004 on validation but ahead on test_full in only 1 of 3 seeds | §7.4, §7.19 |
 | Is there harmful gradient conflict? Is PCGrad needed? | **No.** SupCon↔EBM conflict only at initialisation; I-JEPA is unrelated in direction (cosine about 0) | §7.3 |
 | Can the clustering stage still be improved? | **Yes, at cluster level.** Image-level graph variants (linkage, k, threshold) move B³ by ≤0.01. A learned cluster-level merge pass calibrated on dense validation clusters adds +0.025 to +0.032 on test_full, in every model; repeating it on the merged clusters adds +0.006 to +0.008 more. Centroid-kNN candidates for the fragments with no edge are not worth it (best case about +0.005) | §7.6, §7.12, §7.15 |
 | What is the main error mode? | **Over-segmentation**, now reduced: split SKUs on test_full fall from 66–68% to 52%, fragments per SKU from 4.5–4.6 to 2.6. The false-merge rate rises from 0.20 to 0.31, so the remaining trade-off is between the two | §7.9, §7.12, §7.15 |
 | Does training longer help? | No. Plateau from about 3k steps; pair AUC declines afterwards (EBM overfits). Dropout 0.1 on the energy head removed the decline in a single-seed pilot, but **not at full length over 3 seeds**: best val B³ −0.007 on average, val −0.003 and test_full −0.001 under the final pipeline. Not adopted | §7.1, §7.7, §7.11, §7.14 |
+| Can test-time augmentation help an open-world clusterer? | **Yes.** Averaging 6 views (full + 5 crops) gives validation +0.006 and test_full +0.007, mostly precision. Adopted | §7.17 |
 | Does it fit in 4 GB? | Yes. Peak reserved 3.0 GB for the full design; 1.55 GB without I-JEPA | §7.2 |
 
 ---
@@ -916,6 +1031,7 @@ As in §7.13, this single model is the best of three seeds on validation and als
 - **Short pilots.** Pilots used 2,000 steps. Rankings at that budget matched the full runs where both exist (4 blocks > 2 blocks), but this was not verified for every pilot.
 - **Preservation was tested at one weight** (λ=1, 2 blocks). Weaker weights and preservation on the 4-block design are untested.
 - **The merge pass is calibrated on a pseudo-labelling of validation clusters (majority SKU).** On very impure first-pass clusters this label is noisy. It also can't reach fragments with no candidate edge to their product's main cluster (about 20–23% of the fragment mass on test_full). Later merge rounds reuse a merge model fitted on first-round pairs, so their features drift from its training distribution as clusters grow. Validation picks the number of rounds, which keeps this in check.
+- **The validation calibration corpus is capped at 100 images per product**, while test products reach 2,252 images. Decisions that depend on cluster size, such as the purity split (§7.16), can extrapolate badly. E19 calibrates on all validation images and decides by product-level cross-validation inside validation.
 - **Benchmark console output was not saved.** §7.2 benchmark numbers were recorded from the console during the session.
 - **Test corpora overlap.** test_20 ⊂ test_100 ⊂ test_250 ⊂ test_full, and test_all is drawn from the same 358 SKUs, so they are not independent samples.
 - **Only ViT-S/14 at 196 px was studied.** Larger backbones and resolutions were not tested because of the 4 GB budget.
@@ -924,18 +1040,25 @@ As in §7.13, this single model is the best of three seeds on validation and als
 
 ## 10. Recommended next steps
 
-The items from the previous versions of this list are done:
-- seed replicates, energy-head regularisation pilots and a cluster-level merge pass (§7.10–7.12);
-- the full-length dropout replication (§7.14). It was negative, so the training-side recipe is settled for this backbone.
+Done since the previous version of this list:
+- merge rounds (§7.15);
+- purity split (§7.16, held back);
+- TTA (§7.17, adopted);
+- checkpoint selection by pair AUC (§7.18, negative);
+- preservation λ 0.1 / 0.3 (§7.19, not adopted).
 
-The largest remaining lever is the clustering stage. Merge rounds (§7.15) took the edge-reachable part of item 1 below. In order of expected value:
+The training recipe is settled for this backbone.
 
-1. **Precision side: a per-cluster purity check.** Rounds raise the false-merge rate to 0.31 on test_full. Split clusters whose members form two dense sub-groups, or refit the merge model per round on validation. This is now the larger lever.
-2. **Reach the unreachable fragments** (lower priority after §7.15: centroid-kNN candidates reach only 24–36% of that mass, for a best case of about +0.005). About 22% of the fragment mass on test_full has no candidate edge to its product's main cluster. Options:
-   - cluster-level candidates (kNN between cluster centroids);
-   - test-time multi-crop embedding averaging.
-3. **If training is revisited**, aim at the pair AUC that peaks early and then declines (epochs 2–4, §7.7, §7.14). Selecting checkpoints by pair AUC rather than B³, or using a shorter schedule, is cheaper to test than further regularisation. Every such change needs 3 seeds: single-seed pilots have not predicted full-length results (§7.14).
-4. **Optional ablation 8b:** preservation λ ∈ {0.1, 0.3} on the 4-block design. Low priority, given §7.4.
+1. **E19: calibrate on all validation images, decided by cross-validation inside validation** (`configs/audit_calall.yaml`, about 5–6 h).
+   - Variants: {100/SKU, all images} × {merge rounds, + purity split}, on the adopted TTA embeddings, for the 3 final-design seeds.
+   - Each variant is also scored by product-level 2-fold cross-validation on validation (`val_cv_bcubed_f1`): calibrate on half of the validation products at the variant's own image cap, score the other half with all their images. So the 100/SKU and uncapped calibrations are compared on identical held-out corpora, and nothing is scored in-sample.
+   - **Decision rules, fixed before the run:**
+     - (a) all-image calibration replaces 100/SKU if its CV B³ is higher in all 3 seeds;
+     - (b) within the chosen calibration, the split is adopted if CV B³ with the split beats CV B³ without it in all 3 seeds.
+
+     Test results are reported, not used.
+2. **Final evaluation** of whatever E19 selects, with `scripts/evaluate.py` (TTA is already the default in `configs/evaluate.yaml`). Then align `configs/cluster.yaml`, the folder-export defaults, with the final pipeline.
+3. Optional, for rigour: 2–3 more seeds of preservation λ = 0.1 (§7.19) to settle whether its +0.004 validation gain is real.
 
 ---
 
@@ -944,7 +1067,7 @@ The largest remaining lever is the clustering stage. Merge rounds (§7.15) took 
 ```powershell
 # environment
 .venv\Scripts\activate
-python -m unittest discover -s tests -t .                         # 40 tests
+python -m unittest discover -s tests -t .                         # 43 tests
 
 # data splits (already built: data/splits/rp2k/manifest.csv)
 # memory benchmark / gradient diagnostics
@@ -982,6 +1105,19 @@ python scripts/summarize_seeds.py results/audit_final/audit.csv
 # merge rounds (E14): 9-model audit, then the final evaluation with rounds (evaluate.yaml default merge_max_rounds: 5)
 python scripts/audit_clustering.py configs/audit_rounds.yaml
 python scripts/evaluate.py output_dir=results/final_rounds "methods=[graph, graph_merge]" "models=[{name: full_b4_nojepa_s1, checkpoint: best}]" "corpora=[{name: test_100, split: test, max_skus: 100, max_images_per_sku: null}, {name: test_250, split: test, max_skus: 250, max_images_per_sku: null}, {name: test_all, split: test, max_skus: null, max_images_per_sku: 20}, {name: test_full, split: test, max_skus: null, max_images_per_sku: null}]"
+
+# purity split (E15), TTA (E16), pair-AUC selection (E17), preservation 0.1 / 0.3 (E18)
+python scripts/audit_clustering.py configs/audit_split.yaml
+python scripts/audit_clustering.py configs/audit_tta.yaml
+python scripts/train.py experiment.name=full_b4_nojepa_auc seed=0 trainer.max_epochs=10 early_stopping.patience=4 gradient_diagnostics.every_n_steps=100 model.ijepa.enabled=false loss.ijepa.weight=0 checkpoint.monitor=val/pair_auc
+#   (same with seed=1 / _auc_s1 and seed=2 / _auc_s2)
+python scripts/audit_clustering.py configs/audit_auc.yaml
+python scripts/train.py experiment.name=full_b4_nojepa_pres0.1 seed=0 trainer.max_epochs=10 early_stopping.patience=4 gradient_diagnostics.every_n_steps=100 model.ijepa.enabled=false loss.ijepa.weight=0 loss.preservation.weight=0.1
+#   (same with seeds 1 / 2, and with loss.preservation.weight=0.3 as full_b4_nojepa_pres0.3{,_s1,_s2})
+python scripts/audit_clustering.py configs/audit_preservation.yaml
+
+# calibration on all validation images, decided by product-level 2-fold CV inside validation (E19)
+python scripts/audit_clustering.py configs/audit_calall.yaml
 
 # final evaluation of the 1-round pipeline (E12; run before merge_max_rounds existed, i.e. merge_max_rounds=1; evaluate.yaml defaults = 100/SKU calibration + graph_merge)
 python scripts/evaluate.py output_dir=results/final "methods=[graph, graph_merge, graph_cosine]" "models=[{name: full_b4_nojepa_s1, checkpoint: best}, {name: dinov2_vits14_frozen, checkpoint: null, backbone: {name: vit_small_patch14_dinov2.lvd142m, checkpoint: ~/.cache/torch/hub/checkpoints/dinov2_vits14_pretrain.pth, pretrained: true, pooling: cls}, data: {image_size: 196, resize: pad}}]" "corpora=[{name: test_100, split: test, max_skus: 100, max_images_per_sku: null}, {name: test_250, split: test, max_skus: 250, max_images_per_sku: null}, {name: test_all, split: test, max_skus: null, max_images_per_sku: 20}, {name: test_full, split: test, max_skus: null, max_images_per_sku: null}]"

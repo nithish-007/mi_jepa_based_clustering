@@ -1,0 +1,22 @@
+# E19: calibrate on ALL validation images (46,161; up to 1,642 per product) instead of 100 per product,
+# with and without the purity split, on the adopted TTA embeddings. Motivation (E15): validation capped at
+# 100 images per product never shows the calibration a pure cluster of 500-2,000 images, and the split then
+# cut such a product in half on test.
+# Decision is made on validation only, by product-level 2-fold cross-validation (val_cv_*): each variant is
+# calibrated on half of the validation products (at its own image cap) and scored on the other half with all
+# their images, so 100-cap and uncapped calibrations are compared on identical held-out corpora.
+# All four variants share one threshold grid (extended down to 0.02: the uncapped calibration sat at 0.05 in a smoke test).
+#   python scripts/audit_clustering.py configs/audit_calall.yaml
+base: configs/audit_tta.yaml
+
+variants:
+  - {name: cv_cal100_merge_rounds, features: cosine+energy, val_max_images_per_sku: 100, merge_pass: true,
+     threshold_grid: [0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], merge_max_rounds: 5, val_cv_folds: 2}
+  - {name: cv_cal100_merge_rounds_split, features: cosine+energy, val_max_images_per_sku: 100, merge_pass: true,
+     threshold_grid: [0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], merge_max_rounds: 5, split_pass: true, split_min_size: 4,
+     split_threshold_grid: [0.05, 0.1, 0.2, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6, 0.7], val_cv_folds: 2}
+  - {name: cv_calall_merge_rounds, features: cosine+energy, val_max_images_per_sku: null, merge_pass: true,
+     threshold_grid: [0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], merge_max_rounds: 5, val_cv_folds: 2}
+  - {name: cv_calall_merge_rounds_split, features: cosine+energy, val_max_images_per_sku: null, merge_pass: true,
+     threshold_grid: [0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], merge_max_rounds: 5, split_pass: true, split_min_size: 4,
+     split_threshold_grid: [0.05, 0.1, 0.2, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6, 0.7], val_cv_folds: 2}

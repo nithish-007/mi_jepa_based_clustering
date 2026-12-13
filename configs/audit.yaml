@@ -1,0 +1,70 @@
+# Clustering-stage audit on cached embeddings:  python scripts/audit_clustering.py
+# Every variant is calibrated on validation identities only, then applied frozen to the test corpora.
+# Output: results/audit/audit.csv and cached embeddings under results/audit/embeddings/<model>/
+
+seed: 0
+device: auto
+output_dir: results/audit
+checkpoint_root: checkpoints
+
+data:
+  root: data/raw/rp2k
+  manifest: data/splits/rp2k/manifest.csv
+
+models:
+  - name: ijepa_ebm_vits14
+    checkpoint: best
+  - name: dinov2_vits14_frozen
+    checkpoint: null
+    backbone:
+      name: vit_small_patch14_dinov2.lvd142m
+      checkpoint: ~/.cache/torch/hub/checkpoints/dinov2_vits14_pretrain.pth
+      pretrained: true
+      pooling: cls
+    data: {image_size: 196, resize: pad}
+
+calibration:
+  split: val
+  max_skus: null
+
+corpora:
+  - {name: test_100, split: test, max_skus: 100, max_images_per_sku: null}
+  - {name: test_all, split: test, max_skus: null, max_images_per_sku: 20}
+
+clustering:                        # defaults shared by every variant (a variant overrides any key)
+  candidate_embedding: z_inv
+  k_neighbors: 10
+  mutual: false
+  linkage_check: average
+  max_check_pairs: 32
+  threshold_grid: [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+  linkage_threshold_grid: null
+
+embedding:
+  batch_size: 128
+  num_workers: 4
+
+variants:
+  # 1. reproduces the reported pipeline
+  - {name: reported_cap10, features: cosine+energy, val_max_images_per_sku: 10}
+  - {name: reported_cap10_cosine, features: cosine, val_max_images_per_sku: 10}
+  # 2. the validation optimum sat on the lowest grid value (0.3) -> widen the grid
+  - {name: widegrid_cap10, features: cosine+energy, val_max_images_per_sku: 10,
+     threshold_grid: [0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]}
+  # 3. calibrate on validation clusters as dense as the test clusters (10/SKU vs ~150/SKU on test_100)
+  - {name: widegrid_cap100, features: cosine+energy, val_max_images_per_sku: 100,
+     threshold_grid: [0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]}
+  - {name: widegrid_cap100_cosine, features: cosine, val_max_images_per_sku: 100,
+     threshold_grid: [0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]}
+  - {name: widegrid_cap100_energy, features: energy, val_max_images_per_sku: 100,
+     threshold_grid: [0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]}
+  # 4. separate (looser) cluster-linkage threshold, chosen jointly on validation
+  - {name: linkage_sep_cap100, features: cosine+energy, val_max_images_per_sku: 100,
+     threshold_grid: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+     linkage_threshold_grid: [0.05, 0.1, 0.2, 0.3, 0.4, 0.5]}
+  # 5. no linkage check (single linkage): shows how much the check protects precision
+  - {name: single_cap100, features: cosine+energy, val_max_images_per_sku: 100, linkage_check: single,
+     threshold_grid: [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.98]}
+  # 6. more candidates
+  - {name: k20_cap100, features: cosine+energy, val_max_images_per_sku: 100, k_neighbors: 20,
+     threshold_grid: [0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]}

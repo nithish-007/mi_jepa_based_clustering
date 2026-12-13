@@ -1,0 +1,21 @@
+# Repeated cluster-level merge rounds (merge_max_rounds) on top of the final pipeline
+# (100/SKU validation calibration + merge pass). The number of rounds is chosen jointly with the
+# merge threshold on validation; one round is a candidate, so the 1-round result can always be kept.
+# Rows are appended to results/audit_final/audit.csv next to cosine+energy_cal100_merge.
+#   python scripts/audit_clustering.py configs/audit_rounds.yaml
+base: configs/audit_final.yaml
+
+models:
+  - {name: full_b4_nojepa, checkpoint: best}
+  - {name: full_b4_nojepa_s1, checkpoint: best}
+  - {name: full_b4_nojepa_s2, checkpoint: best}
+  - {name: full_b4_v2, checkpoint: best}
+  - {name: full_b4_v2_s1, checkpoint: best}
+  - {name: full_b4_v2_s2, checkpoint: best}
+  - {name: full_b4_nojepa_drop0.1, checkpoint: best}
+  - {name: full_b4_nojepa_drop0.1_s1, checkpoint: best}
+  - {name: full_b4_nojepa_drop0.1_s2, checkpoint: best}
+
+variants:
+  - {name: cosine+energy_cal100_merge_rounds, features: cosine+energy, val_max_images_per_sku: 100, merge_pass: true,
+     merge_max_rounds: 5}

@@ -1,0 +1,21 @@
+# Experiment 2 (E16): test-time multi-crop embedding averaging. Every image (validation and test alike,
+# so the calibration sees the same embeddings) is embedded as the full view plus 5 crops of 85% of the
+# side (centre and four corners), resized back; z_inv / z_dis are averaged and re-normalised.
+# Separate output_dir: the embeddings differ, and the variant names match results/audit_final for the
+# comparison. About 6x the embedding time of a plain audit.
+#   python scripts/audit_clustering.py configs/audit_tta.yaml
+base: configs/audit_final.yaml
+output_dir: results/audit_tta
+
+embedding:
+  tta: {scale: 0.85, crops: [center, tl, tr, bl, br]}
+
+models:
+  - {name: full_b4_nojepa, checkpoint: best}
+  - {name: full_b4_nojepa_s1, checkpoint: best}
+  - {name: full_b4_nojepa_s2, checkpoint: best}
+
+variants:
+  - {name: cosine+energy, features: cosine+energy, val_max_images_per_sku: 10}
+  - {name: cosine+energy_cal100_merge_rounds, features: cosine+energy, val_max_images_per_sku: 100, merge_pass: true,
+     merge_max_rounds: 5}

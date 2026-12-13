@@ -1,0 +1,63 @@
+# Data (raw images and generated splits)
+/data/
+archive.zip
+dataset.zip
+retail_product_checkout/
+dataset/
+*.zip
+
+# Large files kept in the archive
+archive/**/checkpoints/
+archive/**/data/
+archive/duplicates/
+*.ckpt
+
+# mlflow
+mlruns/
+mlflow.db
+
+# academic reports (generated docx)
+records/
+
+# archive files
+archive/
+
+# Outputs
+checkpoints/
+results/
+wandb/
+lightning_logs/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# Env
+.env
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Local research notes and development tooling (not part of the code release)
+EXPERIMENTS.md
+notebooks/
+src/evaluation/analysis.py

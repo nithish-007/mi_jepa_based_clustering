@@ -1,0 +1,10 @@
+# Energy-head dropout 0.1 (3 seeds) under exactly the protocol of configs/audit_final.yaml.
+# Rows are appended to results/audit_final/audit.csv so the comparison with full_b4_nojepa{,_s1,_s2}
+# uses the same validation calibration, variants and corpora.
+#   python scripts/audit_clustering.py configs/audit_dropout.yaml
+base: configs/audit_final.yaml
+
+models:
+  - {name: full_b4_nojepa_drop0.1, checkpoint: best}
+  - {name: full_b4_nojepa_drop0.1_s1, checkpoint: best}
+  - {name: full_b4_nojepa_drop0.1_s2, checkpoint: best}

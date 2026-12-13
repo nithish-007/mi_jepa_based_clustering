@@ -1,0 +1,19 @@
+# Experiment 4 (E18, ablation 8b): feature preservation against frozen DINOv2 at weaker weights
+# (lambda 0.1 and 0.3) on the 4-block no-I-JEPA design, 3 seeds each. Same variants as
+# results/audit_final, so rows compare directly with full_b4_nojepa{,_s1,_s2} (lambda 0).
+#   python scripts/audit_clustering.py configs/audit_preservation.yaml
+base: configs/audit_final.yaml
+
+models:
+  - {name: full_b4_nojepa_pres0.1, checkpoint: best}
+  - {name: full_b4_nojepa_pres0.1_s1, checkpoint: best}
+  - {name: full_b4_nojepa_pres0.1_s2, checkpoint: best}
+  - {name: full_b4_nojepa_pres0.3, checkpoint: best}
+  - {name: full_b4_nojepa_pres0.3_s1, checkpoint: best}
+  - {name: full_b4_nojepa_pres0.3_s2, checkpoint: best}
+
+variants:
+  - {name: cosine+energy, features: cosine+energy, val_max_images_per_sku: 10}
+  - {name: cosine+energy_cal100_merge, features: cosine+energy, val_max_images_per_sku: 100, merge_pass: true}
+  - {name: cosine+energy_cal100_merge_rounds, features: cosine+energy, val_max_images_per_sku: 100, merge_pass: true,
+     merge_max_rounds: 5}

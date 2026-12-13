@@ -80,7 +80,9 @@ class EndToEndTests(unittest.TestCase):
         self.assertTrue((tmp / "results" / "evaluation_tiny" / "calibration.json").is_file())
 
         cluster_cfg = load_config("configs/cluster.yaml")
-        cluster_cfg.update({"checkpoint_root": str(tmp / "checkpoints"), "model": {"name": "tiny", "checkpoint": "best"}})
+        # auto: picks up the calibration.json the evaluation above just wrote (the default points at the final model's)
+        cluster_cfg.update({"checkpoint_root": str(tmp / "checkpoints"), "model": {"name": "tiny", "checkpoint": "best"},
+                            "calibration": "auto"})
         cluster_cfg["input"].update({"manifest": str(tmp / "splits" / "manifest.csv"), "data_root": str(tmp / "raw"), "max_skus": None})
         cluster_cfg["embedding"].update({"batch_size": 8, "num_workers": 0})
         cluster_cfg["export"]["output_dir"] = str(tmp / "results")

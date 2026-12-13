@@ -8,7 +8,7 @@ device: auto
 checkpoint_root: checkpoints
 
 model:
-  name: ijepa_ebm_vits14           # = experiment.name in train.yaml
+  name: full_b4_nojepa_s1          # final model: 4 blocks + SupCon + EBM, no I-JEPA, chosen on validation (EXPERIMENTS.md §7.15)
   checkpoint: best                 # best | last | <path to .ckpt>
 
 input:
@@ -20,19 +20,23 @@ input:
   max_skus: 20
   max_images_per_sku: null
 
-method: graph                      # graph | graph_cosine | hdbscan
+method: graph_merge                # final pipeline (EXPERIMENTS.md §7.20) | graph | graph_merge_split | graph_cosine | hdbscan
+# Path to a calibration.json written by scripts/evaluate.py. The default is the final evaluation's,
+# fitted on validation with the TTA embedding below; a calibration only fits the embedding it was fitted on.
 # auto: results/evaluation_<model>/calibration.json if present, else the calibration stored in the
-# checkpoint, else fit on the val split now. Or give a path to a calibration.json.
-calibration: auto
-calibration_max_images_per_sku: 10
+#       checkpoint (graph only), else fit on the val split now.  validation: fit on the val split now.
+calibration: results/final_tta/evaluation_full_b4_nojepa_s1/calibration.json
+calibration_max_images_per_sku: 100  # when fitting now; 100/SKU kept over all images by E19
 score_if_labels: true
 
-clustering:
+clustering:                        # same as configs/evaluate.yaml
   k_neighbors: 10
   mutual: false
   linkage_check: average
   max_check_pairs: 32
-  threshold_grid: [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+  threshold_grid: [0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+  merge_threshold_grid: [0.5, 0.6, 0.7, 0.8, 0.9, 0.95]
+  merge_max_rounds: 5
   hdbscan:
     min_cluster_size: 2
     min_samples: null
@@ -41,6 +45,7 @@ clustering:
 embedding:
   batch_size: 128
   num_workers: 4
+  tta: {scale: 0.85, crops: [center, tl, tr, bl, br]}   # must match the calibration (EXPERIMENTS.md §7.17); 6x embedding time
 
 export:
   output_dir: results

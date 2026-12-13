@@ -8,7 +8,7 @@ This document records the model architecture, the evaluation protocol, and every
 - the cluster-level merge pass;
 - the final test evaluation.
 
-The results come from `mlflow.db`, `results/**/audit.csv`, `results/evaluation_*/metrics.csv`, `results/final/` and `results/gradient_diagnostics/*.csv`. A number that was not measured is marked as such. Nothing here is estimated.
+The results come from `mlflow.db`, `results/**/audit.csv`, `results/evaluation_*/metrics.csv`, `results/final/`, `results/final_rounds/`, `results/final_tta/` and `results/gradient_diagnostics/*.csv`. A number that was not measured is marked as such. Nothing here is estimated.
 
 ---
 
@@ -16,7 +16,7 @@ The results come from `mlflow.db`, `results/**/audit.csv`, `results/evaluation_*
 
 **Task.** Group product images into one cluster per product (SKU) without knowing how many products there are. The test products never appear in training (open-world). The dataset is RP2K, split by SKU: 1,671 training, 358 validation and 358 test products.
 
-**Main result.** Every number below is calibrated on the validation split only and applied unchanged to test. The trained-model rows are the mean over 3 training seeds, with [min–max] across seeds (§7.12, §7.15, §7.17). The final-evaluation run with TTA is pending E19 (§10).
+**Main result.** Every number below is calibrated on the validation split only and applied unchanged to test. The trained-model rows are the mean over 3 training seeds, with [min–max] across seeds (§7.12, §7.15, §7.17). E19 (§7.20) kept the 100/SKU calibration and left the purity split out, so the TTA row is the final pipeline. Its single-model final evaluation is in §7.20.
 
 | Pipeline | test_100 B³-F1 | test_250 | test_all (≤20 img/SKU) | **test_full (43,112 images)** |
 |---|---|---|---|---|
@@ -26,11 +26,11 @@ The results come from `mlflow.db`, `results/**/audit.csv`, `results/evaluation_*
 | 4 blocks + SupCon + EBM, no I-JEPA, + 100/SKU calibration + merge pass (1 round, §7.12) | 0.945 | 0.913 | 0.872 | 0.881 [0.868–0.903] |
 | **Same, with up to 5 merge rounds chosen on validation (final, §7.15)** | **0.952** | **0.920** | **0.874** | **0.887 [0.874–0.911]** |
 | Final pipeline with I-JEPA | 0.953 | 0.919 | 0.881 | 0.890 [0.882–0.900] |
-| **+ test-time multi-crop averaging (TTA, adopted in §7.17; current final pipeline)** | **0.949** | **0.921** | **0.885** | **0.895 [0.880–0.912]** |
+| **+ test-time multi-crop averaging (TTA, §7.17): final pipeline, confirmed by E19 (§7.20)** | **0.949** | **0.921** | **0.885** | **0.895 [0.880–0.912]** |
 
 **Conclusions.** Full evidence is in §7 and §8.
-1. **Fine-tuning helps a lot.** On the full test set (43,112 images, 358 unseen products), B³-F1 rises from 0.620 (frozen DINOv2, same calibration) to 0.887 with the final pipeline (3-seed mean).
-   - The single model chosen on validation (`full_b4_nojepa_s1`) scores 0.911 (§7.15).
+1. **Fine-tuning helps a lot.** On the full test set (43,112 images, 358 unseen products), B³-F1 rises from 0.620 (frozen DINOv2, same calibration, no TTA) to 0.887 with the same clustering pipeline, and to 0.895 with TTA (3-seed means).
+   - The single model chosen on validation (`full_b4_nojepa_s1`) scores 0.912 with the final pipeline (§7.20), and 0.911 without TTA (§7.15).
    - The original reported checkpoint scored 0.845 on test_all, against 0.874 now (3-seed mean).
 2. **The clustering stage had the second-largest lever.** Two changes, both selected on validation only:
    - calibrating on 100 instead of 10 images per validation product;
@@ -56,7 +56,13 @@ The results come from `mlflow.db`, `results/**/audit.csv`, `results/evaluation_*
    - **The final design has no energy-head dropout.**
    - Selecting checkpoints by pair AUC instead of B³ is worse: validation −0.002 and test_full −0.005, behind in 3 of 3 seeds (§7.18).
 8. **Test-time multi-crop averaging helps cheaply** (§7.17). No retraining is needed, at 6× the embedding time. Validation +0.006 and test_full +0.007 (3-seed means), mostly through precision: the false-merge rate falls from 0.31 to 0.27. **Adopted.**
-9. **A purity split helps on validation, but its calibration doesn't cover large products** (§7.16). It passed its validation rule (+0.009 to +0.019), but on test it halves one 1,000-image product (test_100 −0.011, test_full +0.007). The cause is the 100-images-per-product cap on validation. It is held back pending a calibration on all validation images (E19).
+9. **A purity split helps in-sample on validation, but not under cross-validation** (§7.16, §7.20).
+   - It passed its in-sample validation rule (+0.009 to +0.019), but on test it halves one 1,000-image product (test_100 −0.011).
+   - Under product-level cross-validation inside validation it is ahead in only 1 of 3 seeds. **Not adopted.**
+10. **Calibrating on all validation images doesn't beat 100 per product** (§7.20).
+    - Under product-level cross-validation it is ahead in only 2 of 3 seeds (+0.002 on average).
+    - It lowers the threshold and trades precision for recall: test_full 0.895 vs 0.895, better on dense corpora, worse on test_all.
+    - **The 100/SKU calibration stays.** A post-hoc candidate (all images + split) is left for a pre-declared test on new seeds (§10).
 
 ---
 
@@ -315,6 +321,7 @@ The changes are grouped by area. The existing folder layout, MLflow logging, ear
 | E16 | Test-time multi-crop embedding averaging (3 seeds) | `configs/audit_tta.yaml` → `results/audit_tta/` | 7.17 |
 | E17 | Checkpoint selection by validation pair AUC (3 seeds) | MLflow `full_b4_nojepa_auc{,_s1,_s2}`; `configs/audit_auc.yaml` | 7.18 |
 | E18 | Preservation λ ∈ {0.1, 0.3}, 4 blocks (3 seeds each) | MLflow `full_b4_nojepa_pres0.{1,3}{,_s1,_s2}`; `configs/audit_preservation.yaml` | 7.19 |
+| E19 | Calibration on all validation images vs 100/SKU, with and without the split, decided by product-level CV; final evaluation of the selected pipeline | `configs/audit_calall.yaml` → `results/audit_tta/audit.csv`; `results/final_tta/` | 7.20 |
 
 Mapping to the ablation list:
 
@@ -1004,13 +1011,102 @@ Test B³ means, plain → TTA:
   - Under the original clustering it is ahead in 2 of 3 seeds. The effect is about the size of the seed spread.
 - This revises the λ = 1 result from the 2-block pilots (§7.4). Strong preservation hurts, but a light anchor (λ = 0.1, drift cosine about 0.74 instead of 0.40) is neutral to slightly positive. Establishing it would take more seeds.
 
+### 7.20 E19 — Calibration on all validation images, decided by cross-validation
+**Question.** The validation calibration corpus is capped at 100 images per product, while test products reach 2,252 images. Does calibrating on all 46,161 validation images (up to 1,642 per product) do better? And does it make the purity split (§7.16) safe to adopt?
+
+**Method** (`configs/audit_calall.yaml` → `results/audit_tta/audit.csv`; adopted TTA embeddings; 3 seeds of the final design):
+- Four variants: {100/SKU, all images} × {merge rounds, + purity split}. All share the threshold grid (extended down to 0.02), up to 5 merge rounds, and the split grid of §7.16.
+- In-sample validation B³ can't compare the two calibrations, because each is scored on its own corpus. So every variant is also scored by **product-level 2-fold cross-validation inside validation** (`val_cv_bcubed_f1`, `cross_validate` in `clustering_audit.py`):
+  - the validation products are split into two seeded folds;
+  - the variant is calibrated on one fold at its own image cap and scored on the other fold's products with all their images;
+  - the two fold scores are averaged.
+
+  Both calibrations are therefore scored on identical held-out corpora, and nothing is scored in-sample.
+- **Decision rules, fixed before the run** (§10):
+  - (a) all-image calibration replaces 100/SKU if its CV B³ is higher in all 3 seeds;
+  - (b) within the chosen calibration, the split is adopted if CV B³ with the split beats CV B³ without it in all 3 seeds.
+
+  Test results are reported, not used.
+
+**Validation, 2-fold CV B³:**
+
+| | Seed 0 | Seed 1 | Seed 2 | Mean |
+|---|---|---|---|---|
+| 100/SKU, merge rounds (final pipeline) | 0.9037 | 0.9151 | 0.9215 | 0.9134 |
+| 100/SKU + split | 0.9133 | 0.9131 | 0.9123 | 0.9129 |
+| all images, merge rounds | 0.9084 | 0.9146 | 0.9236 | 0.9156 |
+| all images + split | 0.9120 | 0.9191 | 0.9287 | 0.9200 |
+
+The CV scores are for held-out products with all their images, so they are not comparable with the in-sample validation B³ elsewhere in this document.
+
+Calibrations fitted on the whole validation split:
+- first-pass threshold 0.15 (100/SKU) vs 0.05 (all images);
+- merge threshold 0.8 and 5 rounds in every case;
+- split threshold 0.45 / 0.45 / 0.5 (100/SKU) and 0.5 / 0.45 / 0.3 (all images).
+
+The 100/SKU merge-rounds variant reproduces the §7.17 rows exactly.
+
+- **Rule (a) fails.** All-image calibration is ahead in 2 of 3 seeds: +0.005, −0.0005, +0.002. The seed-1 deficit is tiny, but the rule is strict on purpose. Comparing the split variants instead gives the same verdict (−0.001, +0.006, +0.017). **The 100/SKU calibration stays.**
+- **Rule (b) fails.** Within 100/SKU, the split is ahead in only 1 of 3 seeds: +0.010, −0.002, −0.009.
+  - In-sample, the same split gained in all 3 seeds: +0.011, +0.007, +0.007 (validation 0.8830 → 0.8945, 0.8908 → 0.8982, 0.8783 → 0.8850). This is how it passed the in-sample rule in §7.16.
+  - Under cross-validation the mean gain disappears (−0.0005), consistent with the test_100 regression found in §7.16.
+  - **The split is not adopted.**
+- **Post-hoc observation, not a rule outcome.** With the all-image calibration, the split gains in all 3 seeds (+0.004, +0.005, +0.005). All images + split beats the final pipeline in all 3 seeds (+0.008, +0.004, +0.007). This comparison was not declared before the run, and test doesn't clearly support it (below). It is recorded as a candidate, not adopted (§10).
+
+**Test (reported, not used).** Mean [min–max] over 3 seeds:
+
+| | test_100 | test_250 | test_all | test_full | test_full B³ P / R |
+|---|---|---|---|---|---|
+| **100/SKU, merge rounds (final pipeline)** | 0.949 | 0.921 | 0.885 | 0.895 [0.880–0.912] | 0.922 / 0.868 |
+| 100/SKU + split | 0.934 | 0.913 | 0.890 | 0.899 [0.892–0.909] | 0.946 / 0.855 |
+| all images, merge rounds | 0.955 | 0.931 | 0.872 | 0.895 [0.883–0.919] | 0.884 / 0.908 |
+| all images + split | 0.957 | 0.933 | 0.874 | 0.898 [0.888–0.917] | 0.892 / 0.904 |
+
+- **The image cap moves the operating point. It doesn't make the scorer better.**
+  - With all images, the dense validation clusters favour a lower first-pass threshold (0.05 instead of 0.15), which trades precision for recall.
+  - On test_full, precision falls from 0.922 to 0.884 and recall rises from 0.868 to 0.908, leaving B³ unchanged (0.895 vs 0.895).
+  - It helps the dense corpora (test_100 +0.006, test_250 +0.010). It hurts test_all, which has at most 20 images per product (−0.013; precision 0.877 → 0.847).
+  - Cross-validation, which like test_full scores products with all their images, also finds nearly a tie (+0.002).
+- **The calibration-range diagnosis of §7.16 is supported.** Calibrated on all images, the split no longer damages test_100: 0.955 → 0.957, against 0.949 → 0.934 under the 100/SKU calibration.
+- Cost: TTA-embedding the full validation split takes about 11 minutes per model.
+
+**Decision:** the final pipeline is unchanged from §7.17:
+- TTA embeddings;
+- 100/SKU validation calibration;
+- graph clustering plus the merge pass with up to 5 rounds (`graph_merge`).
+
+The split remains available as method `graph_merge_split`, off by default.
+
+**Final evaluation of the final pipeline** (`results/final_tta/`, `scripts/evaluate.py` with the `configs/evaluate.yaml` defaults, `full_b4_nojepa_s1`):
+- Calibration on 17,777 validation images (100/SKU, 358 products) chose a first-pass threshold of 0.15, a merge threshold of 0.8 and 5 rounds. Validation B³ is 0.891 (0.879 without the merge pass).
+- Every `graph_merge` number matches the corresponding `audit_tta` row exactly.
+- The no-TTA run of §7.15 (`results/final_rounds/`) is the comparison.
+
+| Corpus | Method | Images | B³-F1 | B³ P | B³ R | NMI | ARI | False-merge | False-split | Frag/SKU | Pred / true clusters |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| test_100 | graph (cos+E), TTA | 15,099 | 0.934 | 0.993 | 0.882 | 0.960 | 0.949 | 0.068 | 0.630 | 3.91 | 376 / 100 |
+| test_100 | graph_merge, rounds, no TTA (§7.15) | 15,099 | 0.957 | 0.987 | 0.928 | 0.977 | 0.968 | 0.170 | 0.440 | 2.03 | 175 / 100 |
+| test_100 | **graph_merge, rounds, TTA (final)** | 15,099 | **0.958** | 0.991 | 0.927 | 0.978 | 0.972 | 0.152 | 0.400 | 1.94 | 170 / 100 |
+| test_250 | graph (cos+E), TTA | 31,194 | 0.914 | 0.963 | 0.869 | 0.958 | 0.927 | 0.135 | 0.600 | 3.74 | 860 / 250 |
+| test_250 | graph_merge, rounds, no TTA | 31,194 | 0.934 | 0.958 | 0.911 | 0.970 | 0.951 | 0.253 | 0.488 | 2.38 | 472 / 250 |
+| test_250 | **graph_merge, rounds, TTA (final)** | 31,194 | **0.935** | 0.958 | 0.913 | 0.972 | 0.955 | 0.227 | 0.448 | 2.18 | 442 / 250 |
+| test_all | graph (cos+E), TTA | 5,858 | 0.875 | 0.896 | 0.854 | 0.963 | 0.814 | 0.127 | 0.458 | 1.84 | 593 / 358 |
+| test_all | graph_merge, rounds, no TTA | 5,858 | 0.885 | 0.873 | 0.897 | 0.966 | 0.815 | 0.194 | 0.346 | 1.57 | 464 / 358 |
+| test_all | **graph_merge, rounds, TTA (final)** | 5,858 | **0.890** | 0.879 | 0.901 | 0.968 | 0.822 | 0.156 | 0.327 | 1.50 | 452 / 358 |
+| **test_full** | graph (cos+E), TTA | 43,112 | 0.893 | 0.941 | 0.849 | 0.952 | 0.881 | 0.174 | 0.603 | 3.88 | 1,239 / 358 |
+| **test_full** | graph_merge, rounds, no TTA | 43,112 | 0.911 | 0.929 | 0.893 | 0.962 | 0.902 | 0.297 | 0.517 | 2.52 | 676 / 358 |
+| **test_full** | **graph_merge, rounds, TTA (final)** | 43,112 | **0.912** | 0.933 | 0.892 | 0.964 | 0.899 | 0.249 | 0.480 | 2.30 | 644 / 358 |
+
+- For this seed, TTA mainly reduces errors rather than raising B³ much (test_full +0.002). On test_full the false-merge rate falls from 0.297 to 0.249, the false-split rate from 0.517 to 0.480, and fragments per product from 2.52 to 2.30.
+- As in §7.13 and §7.15, this single model is the best of three seeds on validation and also on test, so its numbers are optimistic. **The figure to quote is the 3-seed mean: 0.895 [0.880–0.912] on test_full.**
+
 ---
 
 ## 8. Answers to the research questions
 
 | Question | Answer | Evidence |
 |---|---|---|
-| Does fine-tuning beat frozen DINOv2? | **Yes, by a wide margin**: B³ 0.620 → 0.887 on test_full (same calibration; 3-seed mean of the final pipeline) | §7.12, §7.13, §7.15 |
+| Does fine-tuning beat frozen DINOv2? | **Yes, by a wide margin**: B³ 0.620 → 0.887 on test_full (same calibration and clustering pipeline, no TTA; 3-seed mean), and 0.895 with TTA | §7.12, §7.13, §7.15, §7.17 |
 | Does adaptation depth matter? | Yes. 0 → 2 → 4 trainable blocks: validation B³ 0.735 → 0.826 → 0.846 at equal budget | §7.4 |
 | Does SupCon + EBM beat either alone? | The EBM score is the key part. Energy-only ≈ cosine+energy; cosine-only is 0.03–0.04 lower. SupCon still helps the backbone and the candidate graph | §7.5, §7.8 |
 | Does I-JEPA help? | **Not enough to justify it.** Over 3 seeds: +0.003 to +0.005 validation; +0.01 on test with the original clustering, +0.001 on test_full with the final pipeline; the sign varies by seed. Its gradient is about 10–55× smaller than the others'. Costs 2× VRAM and 1.4× time. Dropped from the final design | §7.3, §7.10, §7.12 |
@@ -1020,6 +1116,7 @@ Test B³ means, plain → TTA:
 | What is the main error mode? | **Over-segmentation**, now reduced: split SKUs on test_full fall from 66–68% to 52%, fragments per SKU from 4.5–4.6 to 2.6. The false-merge rate rises from 0.20 to 0.31, so the remaining trade-off is between the two | §7.9, §7.12, §7.15 |
 | Does training longer help? | No. Plateau from about 3k steps; pair AUC declines afterwards (EBM overfits). Dropout 0.1 on the energy head removed the decline in a single-seed pilot, but **not at full length over 3 seeds**: best val B³ −0.007 on average, val −0.003 and test_full −0.001 under the final pipeline. Not adopted | §7.1, §7.7, §7.11, §7.14 |
 | Can test-time augmentation help an open-world clusterer? | **Yes.** Averaging 6 views (full + 5 crops) gives validation +0.006 and test_full +0.007, mostly precision. Adopted | §7.17 |
+| Does calibrating on more validation images help? | **No.** All 46,161 validation images instead of 100 per product: product-level CV B³ is ahead in only 2 of 3 seeds (+0.002 on average). It lowers the threshold and trades precision for recall (test_full 0.895 vs 0.895). The purity split doesn't survive cross-validation under the 100/SKU calibration either. Neither is adopted | §7.20 |
 | Does it fit in 4 GB? | Yes. Peak reserved 3.0 GB for the full design; 1.55 GB without I-JEPA | §7.2 |
 
 ---
@@ -1029,9 +1126,12 @@ Test B³ means, plain → TTA:
 - **Seeds.** The three full-length designs (I-JEPA, no I-JEPA, no I-JEPA + dropout) have 3 seeds each. Seed-to-seed spread on test_full is up to 0.037 B³ (0.874–0.911 for the final pipeline), so differences under about 0.01 are not meaningful. All pilots (E3, E10) are single-seed.
 - **Early stopping shortened two seed runs.** `full_b4_v2_s2` stopped at 9 epochs and `full_b4_nojepa_s2` at 5 (best epoch 0). Both were kept, because early stopping is part of the protocol.
 - **Short pilots.** Pilots used 2,000 steps. Rankings at that budget matched the full runs where both exist (4 blocks > 2 blocks), but this was not verified for every pilot.
-- **Preservation was tested at one weight** (λ=1, 2 blocks). Weaker weights and preservation on the 4-block design are untested.
+- **Preservation was tested at λ=1 (2 blocks, single seed) and λ ∈ {0.1, 0.3} (4 blocks, 3 seeds each).** λ=0.1's validation gain (+0.004) is about the size of the seed spread, so whether it helps remains open (§7.19).
 - **The merge pass is calibrated on a pseudo-labelling of validation clusters (majority SKU).** On very impure first-pass clusters this label is noisy. It also can't reach fragments with no candidate edge to their product's main cluster (about 20–23% of the fragment mass on test_full). Later merge rounds reuse a merge model fitted on first-round pairs, so their features drift from its training distribution as clusters grow. Validation picks the number of rounds, which keeps this in check.
-- **The validation calibration corpus is capped at 100 images per product**, while test products reach 2,252 images. Decisions that depend on cluster size, such as the purity split (§7.16), can extrapolate badly. E19 calibrates on all validation images and decides by product-level cross-validation inside validation.
+- **The validation calibration corpus is capped at 100 images per product**, while test products reach 2,252 images.
+  - E19 (§7.20) tested calibrating on all validation images (up to 1,642 per product) under product-level cross-validation. It moved the precision/recall operating point without raising B³, so the cap stays.
+  - Decisions that depend on cluster size, like the purity split, can still extrapolate badly to products larger than any in validation.
+  - The cross-validation is 2-fold, so each fold calibrates on about 179 products, half of what the final calibration uses.
 - **Benchmark console output was not saved.** §7.2 benchmark numbers were recorded from the console during the session.
 - **Test corpora overlap.** test_20 ⊂ test_100 ⊂ test_250 ⊂ test_full, and test_all is drawn from the same 358 SKUs, so they are not independent samples.
 - **Only ViT-S/14 at 196 px was studied.** Larger backbones and resolutions were not tested because of the 4 GB budget.
@@ -1045,20 +1145,18 @@ Done since the previous version of this list:
 - purity split (§7.16, held back);
 - TTA (§7.17, adopted);
 - checkpoint selection by pair AUC (§7.18, negative);
-- preservation λ 0.1 / 0.3 (§7.19, not adopted).
+- preservation λ 0.1 / 0.3 (§7.19, not adopted);
+- calibration on all validation images, decided by product-level CV (§7.20, not adopted; the split stays out too);
+- final evaluation of the selected pipeline with TTA (§7.20);
+- `configs/cluster.yaml`, the folder-export defaults, aligned with the final pipeline.
 
-The training recipe is settled for this backbone.
+The training recipe and the clustering pipeline are settled for this backbone. What remains is optional:
 
-1. **E19: calibrate on all validation images, decided by cross-validation inside validation** (`configs/audit_calall.yaml`, about 5–6 h).
-   - Variants: {100/SKU, all images} × {merge rounds, + purity split}, on the adopted TTA embeddings, for the 3 final-design seeds.
-   - Each variant is also scored by product-level 2-fold cross-validation on validation (`val_cv_bcubed_f1`): calibrate on half of the validation products at the variant's own image cap, score the other half with all their images. So the 100/SKU and uncapped calibrations are compared on identical held-out corpora, and nothing is scored in-sample.
-   - **Decision rules, fixed before the run:**
-     - (a) all-image calibration replaces 100/SKU if its CV B³ is higher in all 3 seeds;
-     - (b) within the chosen calibration, the split is adopted if CV B³ with the split beats CV B³ without it in all 3 seeds.
-
-     Test results are reported, not used.
-2. **Final evaluation** of whatever E19 selects, with `scripts/evaluate.py` (TTA is already the default in `configs/evaluate.yaml`). Then align `configs/cluster.yaml`, the folder-export defaults, with the final pipeline.
-3. Optional, for rigour: 2–3 more seeds of preservation λ = 0.1 (§7.19) to settle whether its +0.004 validation gain is real.
+1. **All-image calibration + split, as a pre-declared candidate.** E19 found it ahead of the final pipeline in all 3 seeds under CV, but only post hoc (§7.20). Re-scoring the same validation products can't confirm it.
+   - A fair test: train 3 new seeds of the final design (seeds 3–5).
+   - **Rule, fixed here before any such run:** adopt it only if its CV B³ beats the final pipeline's in all 3 new seeds.
+2. **More seeds of preservation λ = 0.1** (§7.19), to settle whether its +0.004 validation gain is real. The new final-design seeds from item 1 can serve as its λ = 0 side.
+3. Larger backbones or resolutions are outside the 4 GB budget.
 
 ---
 
@@ -1118,6 +1216,13 @@ python scripts/audit_clustering.py configs/audit_preservation.yaml
 
 # calibration on all validation images, decided by product-level 2-fold CV inside validation (E19)
 python scripts/audit_clustering.py configs/audit_calall.yaml
+
+# final evaluation of the selected pipeline (E19, §7.20; evaluate.yaml defaults: TTA, 100/SKU calibration, merge_max_rounds 5)
+python scripts/evaluate.py output_dir=results/final_tta "methods=[graph, graph_merge]" "models=[{name: full_b4_nojepa_s1, checkpoint: best}]" "corpora=[{name: test_100, split: test, max_skus: 100, max_images_per_sku: null}, {name: test_250, split: test, max_skus: 250, max_images_per_sku: null}, {name: test_all, split: test, max_skus: null, max_images_per_sku: 20}, {name: test_full, split: test, max_skus: null, max_images_per_sku: null}]"
+
+# folder export with the final pipeline (configs/cluster.yaml; reuses the calibration written by the line above)
+python scripts/cluster.py                                          # 20 test products, scored against their SKU ids
+python scripts/cluster.py input.image_dir=path/to/images           # any folder, no labels
 
 # final evaluation of the 1-round pipeline (E12; run before merge_max_rounds existed, i.e. merge_max_rounds=1; evaluate.yaml defaults = 100/SKU calibration + graph_merge)
 python scripts/evaluate.py output_dir=results/final "methods=[graph, graph_merge, graph_cosine]" "models=[{name: full_b4_nojepa_s1, checkpoint: best}, {name: dinov2_vits14_frozen, checkpoint: null, backbone: {name: vit_small_patch14_dinov2.lvd142m, checkpoint: ~/.cache/torch/hub/checkpoints/dinov2_vits14_pretrain.pth, pretrained: true, pooling: cls}, data: {image_size: 196, resize: pad}}]" "corpora=[{name: test_100, split: test, max_skus: 100, max_images_per_sku: null}, {name: test_250, split: test, max_skus: 250, max_images_per_sku: null}, {name: test_all, split: test, max_skus: null, max_images_per_sku: 20}, {name: test_full, split: test, max_skus: null, max_images_per_sku: null}]"
